@@ -48,7 +48,6 @@ jobs:
     name: Verify & ${{ inputs.action }} OTA (${{ inputs.channel }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: ${{ inputs.channel }}
 
     steps:
       - name: Checkout repository
