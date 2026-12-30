@@ -56,6 +56,12 @@ export function sha256File(filePath) {
   };
 }
 
+export function normalizeSha256Hex(raw) {
+  if (!raw) return null;
+  const cleaned = String(raw).replace(/[:\s]/g, '').toLowerCase();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export function buildUpdateManifest(input) {
   const versionName = String(input.versionName ?? '').trim();
   const versionCode = Number(input.versionCode);
@@ -65,9 +71,7 @@ export function buildUpdateManifest(input) {
   const apkUrl = String(input.apkUrl ?? '').trim();
   const releaseNotes = String(input.releaseNotes ?? '').trim();
   const isMandatory = input.isMandatory === true || input.isMandatory === 'true';
-  const expectedSignerSha256 = input.expectedSignerSha256
-    ? String(input.expectedSignerSha256).trim().toLowerCase()
-    : null;
+  const expectedSignerSha256 = normalizeSha256Hex(input.expectedSignerSha256);
   const trustedOrigins =
     Array.isArray(input.trustedOrigins) && input.trustedOrigins.length > 0
       ? input.trustedOrigins.map((o) => String(o).trim().toLowerCase()).filter(Boolean)

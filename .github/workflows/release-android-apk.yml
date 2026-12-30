@@ -287,17 +287,21 @@ jobs:
         run: |
           mkdir -p dist
           curl --fail --location --proto '=https' --output "dist/$APK_FILENAME" "$ARTIFACT_URL"
-          if [ -n "$EXPECTED_SIGNER" ] && command -v apksigner >/dev/null 2>&1; then
-            ACTUAL_CERT=$(apksigner verify --print-certs "dist/$APK_FILENAME" | grep -i "SHA-256 digest" | head -n1 | awk '{print tolower($NF)}')
-            if [ -n "$ACTUAL_CERT" ] && [ "$ACTUAL_CERT" != "$(echo "$EXPECTED_SIGNER" | tr '[:upper:]' '[:lower:]')" ]; then
-              echo "::error::APK signer mismatch! actual=$ACTUAL_CERT expected=$EXPECTED_SIGNER"
+          NORMALIZED_SIGNER=""
+          if [ -n "$EXPECTED_SIGNER" ]; then
+            NORMALIZED_SIGNER=$(echo "$EXPECTED_SIGNER" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          fi
+          if [ -n "$NORMALIZED_SIGNER" ] && command -v apksigner >/dev/null 2>&1; then
+            ACTUAL_CERT=$(apksigner verify --print-certs "dist/$APK_FILENAME" | grep -i "SHA-256 digest" | head -n1 | awk '{print $NF}' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+            if [ -n "$ACTUAL_CERT" ] && [ "$ACTUAL_CERT" != "$NORMALIZED_SIGNER" ]; then
+              echo "::error::APK signer mismatch! actual=$ACTUAL_CERT expected=$NORMALIZED_SIGNER"
               exit 1
             fi
             echo "Verified APK signer matches EXPO_PUBLIC_EXPECTED_SIGNER_SHA256."
           fi
           SIGNER_ARG=""
-          if [ -n "$EXPECTED_SIGNER" ]; then
-            SIGNER_ARG="--expected-signer-sha256 $EXPECTED_SIGNER"
+          if [ -n "$NORMALIZED_SIGNER" ]; then
+            SIGNER_ARG="--expected-signer-sha256 $NORMALIZED_SIGNER"
           fi
           # shellcheck disable=SC2086
           node scripts/generate-update-manifest.mjs \

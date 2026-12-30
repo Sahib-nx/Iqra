@@ -296,6 +296,35 @@ describe('Phase 8 — Release Automation, Channel Isolation & Signer Hardening',
     expect(manifest.apkSizeBytes).toBe(fakeApkBytes.byteLength);
     expect(fs.readFileSync(sumsPath, 'utf8')).toContain(fakeSha256);
 
+    // Colon-separated uppercase SHA-256 cert digest normalizes cleanly to 64-char lowercase hex
+    const colonOutPath = path.join(tmpDir, 'update-manifest-colon.json');
+    const colonSigner = signerA.toUpperCase().match(/.{2}/g)?.join(':') ?? '';
+    execFileSync(
+      'node',
+      [
+        scriptPath,
+        '--version-name',
+        '0.3.0',
+        '--version-code',
+        '3',
+        '--runtime-version',
+        'fp-native-3',
+        '--channel',
+        'production',
+        '--apk-path',
+        fakeApkPath,
+        '--apk-url',
+        'https://github.com/example/iqra/releases/download/v0.3.0/iqra-0.3.0-code3.apk',
+        '--expected-signer-sha256',
+        colonSigner,
+        '--out',
+        colonOutPath,
+      ],
+      { encoding: 'utf8' }
+    );
+    const colonManifest = JSON.parse(fs.readFileSync(colonOutPath, 'utf8')) as Record<string, unknown>;
+    expect(colonManifest.expectedSignerSha256).toBe(signerA);
+
     // Preview must never target production update-manifest.json
     expect(() =>
       execFileSync(
