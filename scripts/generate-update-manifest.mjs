@@ -29,6 +29,17 @@ export const DEFAULT_TRUSTED_ORIGINS = [
 
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 
+export function normalizeSignerSha256(value) {
+  if (value === undefined || value === null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  const normalized = raw.replace(/:/g, '').toLowerCase();
+  if (!SHA256_RE.test(normalized)) {
+    throw new Error('expectedSignerSha256 must be a 64-character hex SHA-256 digest.');
+  }
+  return normalized;
+}
+
 export function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -65,9 +76,7 @@ export function buildUpdateManifest(input) {
   const apkUrl = String(input.apkUrl ?? '').trim();
   const releaseNotes = String(input.releaseNotes ?? '').trim();
   const isMandatory = input.isMandatory === true || input.isMandatory === 'true';
-  const expectedSignerSha256 = input.expectedSignerSha256
-    ? String(input.expectedSignerSha256).trim().toLowerCase()
-    : null;
+  const expectedSignerSha256 = normalizeSignerSha256(input.expectedSignerSha256);
   const trustedOrigins =
     Array.isArray(input.trustedOrigins) && input.trustedOrigins.length > 0
       ? input.trustedOrigins.map((o) => String(o).trim().toLowerCase()).filter(Boolean)
@@ -115,10 +124,6 @@ export function buildUpdateManifest(input) {
   if (channel === 'preview' && parsedUrl.pathname.endsWith('/update-manifest.json')) {
     throw new Error('Preview channel manifests must not target the production update-manifest.json path.');
   }
-  if (expectedSignerSha256 && !SHA256_RE.test(expectedSignerSha256)) {
-    throw new Error('expectedSignerSha256 must be a 64-character hex SHA-256 digest.');
-  }
-
   const apkPath = path.resolve(String(input.apkPath ?? ''));
   if (!fs.existsSync(apkPath)) {
     throw new Error(`APK file not found: ${apkPath}`);

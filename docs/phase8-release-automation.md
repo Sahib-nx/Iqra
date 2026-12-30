@@ -24,7 +24,7 @@ All actions are pinned (`actions/checkout@v5`, `actions/setup-node@v6`, `expo/ex
 - `EXPO_PUBLIC_EAS_PROJECT_ID` — UUID from `eas init` (enables silent EAS Update in `app.config.ts`).
 - `EXPO_PUBLIC_SUPABASE_URL` — Supabase project URL.
 - `EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY` — Public anon/publishable key only (never service-role).
-- `EXPO_PUBLIC_EXPECTED_SIGNER_SHA256` — Public 64-hex SHA-256 fingerprint of the release APK signing certificate (**CI/manifest parity check only** — NOT baked into `app.config.ts`, so signer config never invalidates OTA fingerprints; Android runtime verifies directly against `IqraInstallerModule.getInstalledSignerSha256()`).
+- `EXPO_PUBLIC_EXPECTED_SIGNER_SHA256` — Public SHA-256 fingerprint of the release APK signing certificate, as 64 hexadecimal characters (colon-separated `apksigner` format is accepted and normalized) (**CI/manifest parity check only** — NOT baked into `app.config.ts`, so signer config never invalidates OTA fingerprints; Android runtime verifies directly against `IqraInstallerModule.getInstalledSignerSha256()`).
 - `EXPO_PUBLIC_UPDATE_MANIFEST_URL` — Production stable manifest URL: `https://github.com/<OWNER>/<REPO>/releases/latest/download/update-manifest.json`.
 - `EXPO_PUBLIC_PREVIEW_MANIFEST_URL` — Isolated preview manifest URL (must point to `update-manifest-preview.json`, never production `update-manifest.json`).
 - `EXPO_PUBLIC_UPDATE_TRUSTED_ORIGINS` — Optional override; defaults to `https://github.com,https://objects.githubusercontent.com,https://release-assets.githubusercontent.com`.
