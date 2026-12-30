@@ -49,6 +49,12 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     'expo-font',
     'expo-asset',
     [
+      'expo-secure-store',
+      {
+        configureAndroidBackup: true,
+      },
+    ],
+    [
       'expo-splash-screen',
       {
         backgroundColor: '#F6F2E9',

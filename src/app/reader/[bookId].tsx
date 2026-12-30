@@ -18,6 +18,7 @@ import {
   Minus,
   NotebookPen,
   Plus,
+  Sparkles,
   Type,
 } from 'lucide-react-native';
 
@@ -57,6 +58,8 @@ import {
 } from '@/features/reader/readerHtml';
 import { ReaderSettingsModal } from '@/features/reader/ReaderSettingsModal';
 import { StudyInspectorPanel } from '@/features/reader/StudyInspectorPanel';
+import { ExplainSheet } from '@/features/ai/ExplainSheet';
+import type { AiSourceContext } from '@/features/ai/types';
 import { logDebug } from '@/core/logger';
 import { perf } from '@/core/perf';
 import { formatFileSize, readLocalBookBase64 } from '@/services/bookStorage';
@@ -121,6 +124,7 @@ export default function ReaderScreen(): React.JSX.Element {
   // Shared UI state
   const [selectedText, setSelectedText] = useState('');
   const [selectionCfi, setSelectionCfi] = useState('');
+  const [explainContext, setExplainContext] = useState<AiSourceContext | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
@@ -862,6 +866,31 @@ export default function ReaderScreen(): React.JSX.Element {
               </AppText>
               <Pressable
                 accessibilityRole="button"
+                accessibilityLabel="Explain selected text with AI"
+                onPress={() => {
+                  if (!book || !selectedText.trim()) return;
+                  const locatorVal =
+                    book.format === 'epub' && selectionCfi ? selectionCfi : currentLocator.value;
+                  setExplainContext({
+                    bookId: book.id,
+                    bookTitle: book.title,
+                    bookAuthor: book.author,
+                    bookEdition: book.edition,
+                    chapterLabel: currentLocator.label,
+                    locatorType: currentLocator.type,
+                    locatorValue: locatorVal,
+                    selectedText: selectedText.trim(),
+                  });
+                }}
+                style={[styles.selAction, { backgroundColor: theme.colors.surfaceSubtle, borderRadius: theme.radii.sm }]}
+              >
+                <Sparkles size={16} color={theme.colors.highlight} strokeWidth={1.75} />
+                <AppText variant="caption" tone="highlight">
+                  Explain
+                </AppText>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
                 accessibilityLabel="Highlight selected text"
                 onPress={() => void handleSaveHighlight()}
                 style={[styles.selAction, { backgroundColor: theme.colors.accentSubtle, borderRadius: theme.radii.sm }]}
@@ -967,7 +996,19 @@ export default function ReaderScreen(): React.JSX.Element {
           ) : null}
         </View>
 
-        {isTabletSplit ? <View style={styles.splitInspector}>{inspectorElement}</View> : null}
+        {isTabletSplit ? (
+          <View style={styles.splitInspector}>
+            {explainContext ? (
+              <ExplainSheet
+                context={explainContext}
+                onClose={() => setExplainContext(null)}
+                onSaved={() => showNotice('Explanation saved privately.')}
+              />
+            ) : (
+              inspectorElement
+            )}
+          </View>
+        ) : null}
       </View>
 
       <ReaderSettingsModal visible={settingsOpen} onClose={() => setSettingsOpen(false)} />
@@ -982,6 +1023,25 @@ export default function ReaderScreen(): React.JSX.Element {
           <View style={styles.modalInspectorBackdrop}>
             <View style={[styles.modalInspectorSheet, { borderTopColor: theme.colors.border }]}>
               {inspectorElement}
+            </View>
+          </View>
+        </Modal>
+      ) : null}
+
+      {!isTabletSplit && explainContext ? (
+        <Modal
+          visible
+          transparent
+          animationType="slide"
+          onRequestClose={() => setExplainContext(null)}
+        >
+          <View style={styles.modalInspectorBackdrop}>
+            <View style={[styles.modalExplainSheet, { borderTopColor: theme.colors.border }]}>
+              <ExplainSheet
+                context={explainContext}
+                onClose={() => setExplainContext(null)}
+                onSaved={() => showNotice('Explanation saved privately.')}
+              />
             </View>
           </View>
         </Modal>
@@ -1051,6 +1111,10 @@ const styles = StyleSheet.create({
   },
   modalInspectorSheet: {
     height: '72%',
+    borderTopWidth: 1,
+  },
+  modalExplainSheet: {
+    height: '84%',
     borderTopWidth: 1,
   },
 });

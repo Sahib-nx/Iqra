@@ -21,7 +21,9 @@ export type PerfMetricType =
   | 'navigation_interactive'
   | 'cached_screen'
   | 'reader_first_page'
-  | 'scroll_frame_drop';
+  | 'scroll_frame_drop'
+  | 'ai_ttft'
+  | 'ai_total_latency';
 
 export type MeasurementMode = 'expo_go_dev' | 'dev_client' | 'release';
 

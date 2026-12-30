@@ -9,6 +9,7 @@ import { Surface } from '@/components/Surface';
 import { getPublicAppConfig } from '@/core/env';
 import { getSupabaseStatus } from '@/data/supabase/client';
 import type { UrduScriptPreference } from '@/domain/models';
+import { AiSettingsSection } from '@/features/ai/AiSettingsSection';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useTheme, type ColorModePreference } from '@/theme/ThemeProvider';
 
@@ -106,6 +107,8 @@ export default function SettingsScreen(): React.JSX.Element {
         </View>
       </Surface>
 
+      <AiSettingsSection />
+
       <PlaceholderSection
         title="App updates (not implemented yet)"
         phaseLabel="Future Release Requirement"
@@ -113,9 +116,9 @@ export default function SettingsScreen(): React.JSX.Element {
       />
 
       <PlaceholderSection
-        title="AI keys & voice"
-        phaseLabel="Planned — Phases 2–3"
-        description="BYOK Gemini/NVIDIA secure key storage, Urdu/English response preferences, and voice privacy controls are deferred."
+        title="Voice & speech"
+        phaseLabel="Planned — Phase 3"
+        description="Urdu/Arabic speech recognition, transcript preservation, and read-aloud voice controls are deferred to Phase 3."
       />
     </ScreenContainer>
   );

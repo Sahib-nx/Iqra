@@ -1,4 +1,4 @@
-export const LOCAL_SCHEMA_VERSION = 1;
+export const LOCAL_SCHEMA_VERSION = 2;
 
 export interface LocalMigration {
   version: number;
@@ -135,6 +135,78 @@ export const LOCAL_MIGRATIONS: readonly LocalMigration[] = [
       CREATE INDEX IF NOT EXISTS highlights_user_book_idx ON highlights(user_id, book_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS notes_owner_created_idx ON notes(owner_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS outbox_created_idx ON sync_outbox(created_at ASC);
+    `,
+  },
+  {
+    version: 2,
+    sql: `
+      CREATE TABLE IF NOT EXISTS user_provider_settings (
+        owner_id TEXT PRIMARY KEY NOT NULL,
+        gemini_enabled INTEGER NOT NULL DEFAULT 1,
+        nvidia_enabled INTEGER NOT NULL DEFAULT 0,
+        allow_fallback_on_invalid_key INTEGER NOT NULL DEFAULT 0,
+        gemini_model TEXT NOT NULL,
+        nvidia_model TEXT NOT NULL,
+        default_language TEXT NOT NULL DEFAULT 'en' CHECK (default_language IN ('en', 'ur')),
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ai_conversations (
+        id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL,
+        book_id TEXT REFERENCES books(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        context_summary TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ai_messages (
+        id TEXT PRIMARY KEY NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES ai_conversations(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+        content TEXT NOT NULL,
+        provider TEXT CHECK (provider IS NULL OR provider IN ('gemini', 'nvidia')),
+        model TEXT,
+        task_type TEXT NOT NULL DEFAULT 'explain_selection' CHECK (task_type IN ('explain_selection', 'reading_followup')),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS saved_explanations (
+        id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL,
+        book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        book_title TEXT NOT NULL,
+        book_edition TEXT,
+        chapter_label TEXT,
+        locator_type TEXT NOT NULL CHECK (locator_type IN ('pdf_page', 'epub_cfi', 'physical_page')),
+        locator_value TEXT NOT NULL,
+        selected_text TEXT NOT NULL,
+        explanation_json TEXT NOT NULL,
+        language TEXT NOT NULL CHECK (language IN ('en', 'ur')),
+        provider TEXT NOT NULL CHECK (provider IN ('gemini', 'nvidia')),
+        model TEXT NOT NULL,
+        visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility = 'private'),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ai_response_cache (
+        cache_key TEXT PRIMARY KEY NOT NULL,
+        provider TEXT NOT NULL CHECK (provider IN ('gemini', 'nvidia')),
+        model TEXT NOT NULL,
+        prompt_version TEXT NOT NULL,
+        language TEXT NOT NULL CHECK (language IN ('en', 'ur')),
+        detail_level TEXT NOT NULL CHECK (detail_level IN ('shorter', 'simple', 'more_detail', 'example')),
+        explanation_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS ai_conversations_book_idx ON ai_conversations(owner_id, book_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS ai_messages_conversation_created_idx ON ai_messages(conversation_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS saved_explanations_book_idx ON saved_explanations(owner_id, book_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS ai_cache_expires_idx ON ai_response_cache(expires_at ASC);
     `,
   },
 ];
