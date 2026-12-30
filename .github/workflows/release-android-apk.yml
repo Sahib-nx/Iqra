@@ -138,6 +138,7 @@ jobs:
           IQRA_APP_VERSION: ${{ inputs.version_name }}
           IQRA_ANDROID_VERSION_CODE: ${{ inputs.version_code }}
           EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_UPDATE_MANIFEST_URL: ${{ steps.meta.outputs.channel == 'production' && format('https://github.com/{0}/releases/latest/download/update-manifest.json', github.repository) || vars.EXPO_PUBLIC_PREVIEW_MANIFEST_URL }}
         run: |
           FP=$(node -e "const { execSync } = require('node:child_process'); const out = JSON.parse(execSync('npx @expo/fingerprint fingerprint:generate', { encoding: 'utf8' })); console.log(out.hash ?? '');")
           if [ -z "$FP" ]; then
@@ -249,7 +250,6 @@ jobs:
           EXPO_PUBLIC_SUPABASE_URL: ${{ vars.EXPO_PUBLIC_SUPABASE_URL }}
           EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ vars.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
           EXPO_PUBLIC_UPDATE_MANIFEST_URL: ${{ needs.preflight.outputs.channel == 'production' && format('https://github.com/{0}/releases/latest/download/update-manifest.json', github.repository) || vars.EXPO_PUBLIC_PREVIEW_MANIFEST_URL }}
-          EXPO_PUBLIC_UPDATE_TRUSTED_ORIGINS: https://github.com,https://objects.githubusercontent.com,https://release-assets.githubusercontent.com
           BUILD_PROFILE: ${{ inputs.profile }}
         run: |
           eas build \
@@ -260,12 +260,14 @@ jobs:
             --wait > eas-build-result.json
           ARTIFACT_URL=$(node -e "const r = JSON.parse(require('node:fs').readFileSync('eas-build-result.json','utf8')); const b = Array.isArray(r) ? r[0] : r; console.log(b?.artifacts?.buildUrl ?? b?.artifacts?.applicationArchiveUrl ?? '');")
           BUILD_ID=$(node -e "const r = JSON.parse(require('node:fs').readFileSync('eas-build-result.json','utf8')); const b = Array.isArray(r) ? r[0] : r; console.log(b?.id ?? '');")
+          EAS_RUNTIME_FP=$(node -e "const r = JSON.parse(require('node:fs').readFileSync('eas-build-result.json','utf8')); const b = Array.isArray(r) ? r[0] : r; console.log(b?.runtime?.version ?? b?.fingerprint?.hash ?? '');")
           if [ -z "$ARTIFACT_URL" ]; then
             echo "::error::EAS build did not return an artifact URL."
             exit 1
           fi
           echo "artifact_url=$ARTIFACT_URL" >> "$GITHUB_OUTPUT"
           echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+          echo "runtime_fingerprint=$EAS_RUNTIME_FP" >> "$GITHUB_OUTPUT"
 
       - name: Download signed APK, verify signer, & generate isolated manifest
         if: inputs.profile != 'production-play'
@@ -278,7 +280,7 @@ jobs:
           REPO: ${{ github.repository }}
           VERSION_NAME: ${{ inputs.version_name }}
           VERSION_CODE: ${{ inputs.version_code }}
-          RUNTIME_FP: ${{ needs.preflight.outputs.runtime_fingerprint }}
+          RUNTIME_FP: ${{ steps.eas.outputs.runtime_fingerprint || needs.preflight.outputs.runtime_fingerprint }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
           IS_MANDATORY: ${{ inputs.is_mandatory }}
           EXPECTED_SIGNER: ${{ vars.EXPO_PUBLIC_EXPECTED_SIGNER_SHA256 }}

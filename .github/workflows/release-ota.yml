@@ -96,6 +96,9 @@ jobs:
           EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
           EXPO_PUBLIC_APP_ENV: ${{ inputs.channel }}
           IQRA_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_UPDATE_MANIFEST_URL: ${{ inputs.channel == 'production' && format('https://github.com/{0}/releases/latest/download/update-manifest.json', github.repository) || vars.EXPO_PUBLIC_PREVIEW_MANIFEST_URL }}
+          EXPO_PUBLIC_UPDATE_TRUSTED_ORIGINS: ${{ vars.EXPO_PUBLIC_UPDATE_TRUSTED_ORIGINS }}
           OTA_CHANNEL: ${{ inputs.channel }}
           OTA_ACTION: ${{ inputs.action }}
           LATEST_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json

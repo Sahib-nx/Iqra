@@ -19,7 +19,7 @@ import java.io.FileInputStream
 import java.security.MessageDigest
 
 class IqraInstallerModule : Module() {
-  private val appContext: Context
+  private val reactContext: Context
     get() = requireNotNull(appContext.reactContext) { "React context unavailable" }
 
   override fun definition() = ModuleDefinition {
@@ -27,14 +27,14 @@ class IqraInstallerModule : Module() {
 
     AsyncFunction("canRequestPackageInstalls") {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        appContext.packageManager.canRequestPackageInstalls()
+        reactContext.packageManager.canRequestPackageInstalls()
       } else {
         true
       }
     }
 
     AsyncFunction("openUnknownSourcesSettings") {
-      val ctx = appContext
+      val ctx = reactContext
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         val intent = Intent(
           Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -48,7 +48,7 @@ class IqraInstallerModule : Module() {
     }
 
     AsyncFunction("getInstalledSignerSha256") {
-      val ctx = appContext
+      val ctx = reactContext
       val pm = ctx.packageManager
       val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         PackageManager.GET_SIGNING_CERTIFICATES
@@ -65,7 +65,7 @@ class IqraInstallerModule : Module() {
       val file = resolveLocalFile(fileUri)
       require(file.exists() && file.length() > 0L) { "APK file does not exist or is empty." }
 
-      val pm = appContext.packageManager
+      val pm = reactContext.packageManager
       val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         PackageManager.GET_SIGNING_CERTIFICATES
       } else {
@@ -93,7 +93,7 @@ class IqraInstallerModule : Module() {
     }
 
     AsyncFunction("installApkWithSession") { fileUri: String, promise: Promise ->
-      val ctx = appContext
+      val ctx = reactContext
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.packageManager.canRequestPackageInstalls()) {
         promise.resolve(
           mapOf(
