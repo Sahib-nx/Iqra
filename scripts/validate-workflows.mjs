@@ -13,6 +13,8 @@ const yaml = require('js-yaml');
 
 const PINNED_REF_RE = /@([a-f0-9]{40}|v\d+(\.\d+\.\d+)?)$/;
 const SECRET_IN_RUN_RE = /\$\{\{\s*secrets\./;
+const REQUIRES_NODE_MODULES_RE = /\b(eas\s+(build|update)\b|expo\s+config\b|expo-doctor\b|@expo\/fingerprint\b)/;
+const NPM_CI_RE = /\bnpm\s+ci\b/;
 
 export function validateWorkflowDirectory(dirPath = path.resolve('.github/workflows')) {
   if (!fs.existsSync(dirPath)) {
@@ -74,14 +76,25 @@ export function validateWorkflowDirectory(dirPath = path.resolve('.github/workfl
         errors.push(`${file} [${jobId}]: missing steps array.`);
         continue;
       }
+      let hasNpmCi = false;
       for (const step of job.steps) {
         if (typeof step.uses === 'string' && !PINNED_REF_RE.test(step.uses)) {
           errors.push(`${file} [${jobId}]: action "${step.uses}" is not pinned to a major/semver tag or SHA.`);
         }
-        if (typeof step.run === 'string' && SECRET_IN_RUN_RE.test(step.run)) {
-          errors.push(
-            `${file} [${jobId}] "${step.name ?? 'unnamed'}": avoid interpolating secrets directly in run shell script; pass via env:`
-          );
+        if (typeof step.run === 'string') {
+          if (SECRET_IN_RUN_RE.test(step.run)) {
+            errors.push(
+              `${file} [${jobId}] "${step.name ?? 'unnamed'}": avoid interpolating secrets directly in run shell script; pass via env:`
+            );
+          }
+          if (REQUIRES_NODE_MODULES_RE.test(step.run) && !hasNpmCi) {
+            errors.push(
+              `${file} [${jobId}] "${step.name ?? 'unnamed'}": runs Expo/EAS command before "npm ci" has installed node_modules.`
+            );
+          }
+          if (NPM_CI_RE.test(step.run)) {
+            hasNpmCi = true;
+          }
         }
       }
     }
