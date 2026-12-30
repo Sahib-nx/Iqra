@@ -1,0 +1,56 @@
+# Dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native build artifacts & generated folders
+/ios
+/android
+.kotlin/
+*.orig.*
+*.apk
+*.aab
+*.ipa
+
+# Signing credentials & keys (NEVER commit)
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.pem
+google-services.json
+GoogleService-Info.plist
+
+# Environment variables (NEVER commit real secrets)
+.env
+.env.*
+!.env.example
+
+# Local databases & user data
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Metro & debug logs
+.metro-health-check*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.log
+
+# TypeScript / test output
+*.tsbuildinfo
+coverage/
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
