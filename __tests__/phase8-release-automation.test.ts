@@ -278,7 +278,7 @@ describe('Phase 8 — Release Automation, Channel Isolation & Signer Hardening',
         '--apk-url',
         'https://github.com/example/iqra/releases/download/v0.3.0/iqra-0.3.0-code3.apk',
         '--expected-signer-sha256',
-        signerA,
+        signerA.match(/.{1,2}/g)?.join(':') ?? signerA,
         '--release-notes',
         'Adds PDF bookmark sync',
         '--out',
@@ -294,6 +294,7 @@ describe('Phase 8 — Release Automation, Channel Isolation & Signer Hardening',
     expect(manifest.packageId).toBe('com.iqra.app');
     expect(manifest.apkSha256).toBe(fakeSha256);
     expect(manifest.apkSizeBytes).toBe(fakeApkBytes.byteLength);
+    expect(manifest.expectedSignerSha256).toBe(signerA);
     expect(fs.readFileSync(sumsPath, 'utf8')).toContain(fakeSha256);
 
     // Preview must never target production update-manifest.json
