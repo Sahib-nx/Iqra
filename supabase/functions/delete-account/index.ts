@@ -14,7 +14,7 @@
 //   6. Idempotent retry: returns 200 `{ deleted: true, alreadyDeleted: true }` if auth user is already gone.
 //   7. Never logs email, JWT, API keys, notes, or book contents.
 
-import { createClient } from '@supabase/supabase-js';
+import { createClient } from 'jsr:@supabase/supabase-js@2.121.0';
 
 export interface StorageBucketApi {
   list(
