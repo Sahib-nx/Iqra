@@ -237,7 +237,7 @@ export async function handleDeleteAccountRequest(
   });
 }
 
-if (typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
+if (import.meta.main && typeof Deno !== 'undefined' && typeof Deno.serve === 'function') {
   Deno.serve((req: Request) =>
     handleDeleteAccountRequest(req, {
       supabaseUrl: Deno.env.get('SUPABASE_URL') ?? '',

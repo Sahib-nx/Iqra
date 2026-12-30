@@ -68,7 +68,9 @@ jobs:
           deno-version: v2.x
 
       - name: Type-check delete-account Edge Function
-        run: deno check supabase/functions/delete-account/index.ts
+        working-directory: supabase/functions
+        run: deno check --config deno.json --no-npm delete-account/index.ts
 
       - name: Run delete-account Edge Function tests
-        run: deno test --allow-net --allow-env supabase/functions/delete-account/index_test.ts
+        working-directory: supabase/functions
+        run: deno test --config deno.json --no-npm --allow-net --allow-env delete-account/index_test.ts
