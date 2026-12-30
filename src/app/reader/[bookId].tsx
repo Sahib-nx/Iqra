@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Modal,
   Pressable,
+  ScrollView,
   StyleSheet,
   TextInput,
   View,
@@ -11,12 +12,16 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import {
   ArrowLeft,
+  BookOpen,
   Bookmark,
+  Camera,
   ChevronLeft,
   ChevronRight,
   Highlighter,
+  Mic,
   Minus,
   NotebookPen,
+  PanelRight,
   Plus,
   Sparkles,
   Type,
@@ -34,10 +39,14 @@ import {
   listBookmarks,
   listHighlights,
   listNotes,
+  listReadingSessions,
+  recordReadingSession,
   removeBookmark,
   removeHighlight,
   removeNote,
+  updateNote,
   upsertReadingProgress,
+  type ReadingSessionRecord,
 } from '@/data/sqlite/repositories';
 import type {
   BookmarkRecord,
@@ -60,6 +69,8 @@ import { ReaderSettingsModal } from '@/features/reader/ReaderSettingsModal';
 import { StudyInspectorPanel } from '@/features/reader/StudyInspectorPanel';
 import { ExplainSheet } from '@/features/ai/ExplainSheet';
 import type { AiSourceContext } from '@/features/ai/types';
+import { VoiceComposer } from '@/features/voice/VoiceComposer';
+import { OcrCaptureModal } from '@/features/ocr/OcrCaptureModal';
 import { logDebug } from '@/core/logger';
 import { perf } from '@/core/perf';
 import { formatFileSize, readLocalBookBase64 } from '@/services/bookStorage';
@@ -118,13 +129,25 @@ export default function ReaderScreen(): React.JSX.Element {
   const [pdfEngineScript, setPdfEngineScript] = useState<string | null>(null);
   const [pdfShellReady, setPdfShellReady] = useState(false);
 
-  // Physical state
+  // Physical state & reading history
   const [physicalPageInput, setPhysicalPageInput] = useState('1');
+  const [physicalChapterInput, setPhysicalChapterInput] = useState('');
+  const [readingHistory, setReadingHistory] = useState<ReadingSessionRecord[]>([]);
+
+  // OCR state (physical book camera/gallery + scanned PDF page capture fallback)
+  const [ocrModalOpen, setOcrModalOpen] = useState(false);
+  const [pdfOcrBase64, setPdfOcrBase64] = useState<string | null>(null);
+  const [pdfOcrLabel, setPdfOcrLabel] = useState<string | null>(null);
+
+  // Adjustable tablet inspector width
+  const [wideInspector, setWideInspector] = useState(false);
 
   // Shared UI state
   const [selectedText, setSelectedText] = useState('');
   const [selectionCfi, setSelectionCfi] = useState('');
   const [explainContext, setExplainContext] = useState<AiSourceContext | null>(null);
+  const [explainIsVoice, setExplainIsVoice] = useState(false);
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
@@ -142,11 +165,12 @@ export default function ReaderScreen(): React.JSX.Element {
     setWarningNote(null);
     perf.markNavigationStart('reader_open');
     try {
-      const [loadedBook, bms, hls, nts] = await Promise.all([
+      const [loadedBook, bms, hls, nts, sessions] = await Promise.all([
         getBookById(bookId),
         listBookmarks(bookId),
         listHighlights(bookId),
         listNotes(bookId),
+        listReadingSessions(bookId, 12),
       ]);
       if (!loadedBook) {
         setError('Book not found in local library.');
@@ -157,9 +181,11 @@ export default function ReaderScreen(): React.JSX.Element {
       setBookmarks(bms);
       setHighlights(hls);
       setNotes(nts);
+      setReadingHistory(sessions);
 
       if (loadedBook.format === 'physical') {
         setPhysicalPageInput(loadedBook.progress?.locatorValue || '1');
+        setPhysicalChapterInput(loadedBook.progress?.chapterLabel || '');
         const evt = perf.markNavigationInteractive('reader_open');
         logDebug('Perf', 'Reader open (physical, dev-mode)', { durationMs: evt.durationMs, isDevelopmentBuild: evt.isDevelopmentBuild });
       } else if (loadedBook.format === 'pdf') {
@@ -367,13 +393,25 @@ export default function ReaderScreen(): React.JSX.Element {
     const parsedPage = Math.max(1, Number.parseInt(physicalPageInput, 10) || 1);
     const total = book.totalPages ?? 0;
     const pct = total > 0 ? Math.min(100, Math.round((parsedPage / total) * 100)) : 0;
+    const ch = physicalChapterInput.trim();
+    const pagePart = total > 0 ? `p. ${parsedPage} / ${total}` : `p. ${parsedPage}`;
     return {
       type: 'physical_page' as const,
       value: String(parsedPage),
-      label: total > 0 ? `p. ${parsedPage} / ${total}` : `p. ${parsedPage}`,
+      label: ch ? `${ch} · ${pagePart}` : pagePart,
       percent: pct,
     };
-  }, [book, pdfPage, pdfNumPages, epub, epubChapterIndex, epubCfi, epubProgressPct, physicalPageInput]);
+  }, [
+    book,
+    pdfPage,
+    pdfNumPages,
+    epub,
+    epubChapterIndex,
+    epubCfi,
+    epubProgressPct,
+    physicalPageInput,
+    physicalChapterInput,
+  ]);
 
   const handleSaveProgress = useCallback(
     async (locatorValue: string, percent: number, chapterLabel?: string | null) => {
@@ -432,6 +470,7 @@ export default function ReaderScreen(): React.JSX.Element {
         page?: number;
         hasTextLayer?: boolean;
         text?: string;
+        base64?: string;
         message?: string;
       };
       if (msg.type === 'shellReady') {
@@ -449,6 +488,10 @@ export default function ReaderScreen(): React.JSX.Element {
             `Page ${msg.page}`
           );
         }
+      } else if (msg.type === 'pageCaptured' && msg.base64) {
+        setPdfOcrBase64(msg.base64);
+        setPdfOcrLabel(`Scanned PDF · Page ${msg.page ?? pdfPage}`);
+        setOcrModalOpen(true);
       } else if (msg.type === 'selection') {
         setSelectedText(msg.text ?? '');
       } else if (msg.type === 'error' && msg.message) {
@@ -600,6 +643,11 @@ export default function ReaderScreen(): React.JSX.Element {
         setNotes((prev) => [created, ...prev]);
         showNotice('Private note saved.');
       }}
+      onUpdateNote={async (id, title, body) => {
+        const updated = await updateNote({ noteId: id, title, body });
+        setNotes((prev) => prev.map((n) => (n.id === id ? updated : n)));
+        showNotice('Note updated locally.');
+      }}
       onDeleteNote={async (id) => {
         await removeNote(id);
         setNotes((prev) => prev.filter((n) => n.id !== id));
@@ -648,6 +696,28 @@ export default function ReaderScreen(): React.JSX.Element {
 
         <Pressable
           accessibilityRole="button"
+          accessibilityLabel="Scan page text with OCR"
+          onPress={() => {
+            setPdfOcrBase64(null);
+            setPdfOcrLabel(null);
+            setOcrModalOpen(true);
+          }}
+          style={styles.iconBtn}
+        >
+          <Camera size={19} color={theme.colors.accent} strokeWidth={1.75} />
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Ask a voice question"
+          onPress={() => setVoiceModalOpen(true)}
+          style={styles.iconBtn}
+        >
+          <Mic size={19} color={theme.colors.accent} strokeWidth={1.75} />
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
           accessibilityLabel="Bookmark current position"
           onPress={() => void handleAddBookmark()}
           style={styles.iconBtn}
@@ -673,7 +743,20 @@ export default function ReaderScreen(): React.JSX.Element {
           >
             <NotebookPen size={19} color={theme.colors.accent} strokeWidth={1.75} />
           </Pressable>
-        ) : null}
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={wideInspector ? 'Narrow side panel' : 'Widen side panel'}
+            onPress={() => setWideInspector((v) => !v)}
+            style={styles.iconBtn}
+          >
+            <PanelRight
+              size={19}
+              color={wideInspector ? theme.colors.highlight : theme.colors.accent}
+              strokeWidth={1.75}
+            />
+          </Pressable>
+        )}
       </View>
 
       {feedbackBanner ? (
@@ -738,12 +821,24 @@ export default function ReaderScreen(): React.JSX.Element {
               <AppButton label="Retry" onPress={() => void loadBook()} />
             </View>
           ) : book?.format === 'physical' ? (
-            <View style={{ padding: theme.spacing['2xl'], gap: theme.spacing.xl, maxWidth: 640, width: '100%', alignSelf: 'center' }}>
+            <ScrollView
+              contentContainerStyle={{
+                padding: theme.spacing['2xl'],
+                gap: theme.spacing.lg,
+                maxWidth: 660,
+                width: '100%',
+                alignSelf: 'center',
+              }}
+              keyboardShouldPersistTaps="handled"
+            >
               <Surface variant="bordered" padding="xl">
-                <View style={{ gap: theme.spacing.sm }}>
-                  <AppText variant="caption" tone="highlight">
-                    PHYSICAL BOOK COMPANION
-                  </AppText>
+                <View style={{ gap: theme.spacing.xs }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <BookOpen size={15} color={theme.colors.highlight} strokeWidth={1.75} />
+                    <AppText variant="caption" tone="highlight">
+                      PHYSICAL BOOK COMPANION
+                    </AppText>
+                  </View>
                   <AppText variant="title" fontRole="editorial">
                     {book.title}
                   </AppText>
@@ -753,23 +848,68 @@ export default function ReaderScreen(): React.JSX.Element {
                     </AppText>
                   ) : null}
                   <AppText variant="bodySmall" tone="muted">
-                    {book.edition ? `Edition: ${book.edition} · ` : ''}
-                    {book.totalPages ? `${book.totalPages} pages` : 'Metadata only'}
+                    {[
+                      book.edition ? `Edition: ${book.edition}` : null,
+                      book.totalPages ? `${book.totalPages} pages` : 'Metadata only',
+                      book.language.toUpperCase(),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </AppText>
                 </View>
               </Surface>
 
               <Surface variant="subtle" padding="xl">
                 <View style={{ gap: theme.spacing.md }}>
-                  <AppText variant="heading">Current Page</AppText>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.md }}>
+                  <AppText variant="heading">Chapter & Page Position</AppText>
+                  <TextInput
+                    value={physicalChapterInput}
+                    onChangeText={setPhysicalChapterInput}
+                    placeholder="Chapter title (optional)"
+                    placeholderTextColor={theme.colors.textMuted}
+                    style={{
+                      minHeight: 46,
+                      borderWidth: 1,
+                      borderColor: theme.colors.borderStrong,
+                      borderRadius: theme.radii.md,
+                      paddingHorizontal: theme.spacing.md,
+                      backgroundColor: theme.colors.surfaceElevated,
+                      color: theme.colors.textPrimary,
+                      fontSize: 15,
+                    }}
+                  />
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Previous page"
+                      onPress={() => {
+                        const next = Math.max(1, (Number.parseInt(physicalPageInput, 10) || 1) - 1);
+                        setPhysicalPageInput(String(next));
+                        const pct = book.totalPages
+                          ? Math.min(100, Math.round((next / book.totalPages) * 100))
+                          : 0;
+                        const ch = physicalChapterInput.trim() || `Page ${next}`;
+                        void handleSaveProgress(String(next), pct, ch);
+                      }}
+                      style={[
+                        styles.iconBtn,
+                        {
+                          borderWidth: 1,
+                          borderColor: theme.colors.borderStrong,
+                          borderRadius: theme.radii.md,
+                          backgroundColor: theme.colors.surfaceElevated,
+                        },
+                      ]}
+                    >
+                      <ChevronLeft size={18} color={theme.colors.textPrimary} strokeWidth={1.75} />
+                    </Pressable>
                     <TextInput
                       value={physicalPageInput}
                       onChangeText={setPhysicalPageInput}
                       keyboardType="number-pad"
                       style={{
                         flex: 1,
-                        minHeight: 48,
+                        minHeight: 46,
                         borderWidth: 1,
                         borderColor: theme.colors.borderStrong,
                         borderRadius: theme.radii.md,
@@ -777,18 +917,50 @@ export default function ReaderScreen(): React.JSX.Element {
                         backgroundColor: theme.colors.surfaceElevated,
                         color: theme.colors.textPrimary,
                         fontSize: 16,
+                        textAlign: 'center',
                       }}
                     />
-                    <AppButton
-                      label="Update"
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Next page"
                       onPress={() => {
+                        const cur = Number.parseInt(physicalPageInput, 10) || 1;
+                        const next = book.totalPages ? Math.min(book.totalPages, cur + 1) : cur + 1;
+                        setPhysicalPageInput(String(next));
+                        const pct = book.totalPages
+                          ? Math.min(100, Math.round((next / book.totalPages) * 100))
+                          : 0;
+                        const ch = physicalChapterInput.trim() || `Page ${next}`;
+                        void handleSaveProgress(String(next), pct, ch);
+                      }}
+                      style={[
+                        styles.iconBtn,
+                        {
+                          borderWidth: 1,
+                          borderColor: theme.colors.borderStrong,
+                          borderRadius: theme.radii.md,
+                          backgroundColor: theme.colors.surfaceElevated,
+                        },
+                      ]}
+                    >
+                      <ChevronRight size={18} color={theme.colors.textPrimary} strokeWidth={1.75} />
+                    </Pressable>
+                    <AppButton
+                      label="Save"
+                      onPress={async () => {
                         const page = Math.max(1, Number.parseInt(physicalPageInput, 10) || 1);
                         setPhysicalPageInput(String(page));
                         const pct = book.totalPages
                           ? Math.min(100, Math.round((page / book.totalPages) * 100))
                           : 0;
-                        void handleSaveProgress(String(page), pct, `Page ${page}`);
-                        showNotice(`Saved page ${page} locally.`);
+                        const ch = physicalChapterInput.trim() || `Page ${page}`;
+                        await handleSaveProgress(String(page), pct, ch);
+                        const sess = await recordReadingSession({
+                          bookId: book.id,
+                          startLocator: ch === `Page ${page}` ? `p. ${page}` : `${ch} · p. ${page}`,
+                        });
+                        setReadingHistory((prev) => [sess, ...prev].slice(0, 12));
+                        showNotice(`Saved page ${page} & session locally.`);
                       }}
                     />
                   </View>
@@ -812,12 +984,94 @@ export default function ReaderScreen(): React.JSX.Element {
                   ) : null}
                 </View>
               </Surface>
-            </View>
+
+              {/* Quick actions matching digital reader capabilities */}
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setPdfOcrBase64(null);
+                    setPdfOcrLabel(null);
+                    setOcrModalOpen(true);
+                  }}
+                  style={[
+                    styles.selAction,
+                    {
+                      backgroundColor: theme.colors.accent,
+                      borderRadius: theme.radii.md,
+                      minHeight: 46,
+                      paddingHorizontal: 16,
+                    },
+                  ]}
+                >
+                  <Camera size={16} color={theme.colors.onAccent} strokeWidth={1.75} />
+                  <AppText variant="label" tone="onAccent">
+                    Scan Page (OCR)
+                  </AppText>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setVoiceModalOpen(true)}
+                  style={[
+                    styles.selAction,
+                    {
+                      backgroundColor: theme.colors.surfaceSubtle,
+                      borderWidth: 1,
+                      borderColor: theme.colors.borderStrong,
+                      borderRadius: theme.radii.md,
+                      minHeight: 46,
+                      paddingHorizontal: 16,
+                    },
+                  ]}
+                >
+                  <Mic size={16} color={theme.colors.accent} strokeWidth={1.75} />
+                  <AppText variant="label" tone="accent">
+                    Ask by Voice
+                  </AppText>
+                </Pressable>
+              </View>
+
+              {/* Reading History */}
+              <Surface variant="bordered" padding="lg">
+                <View style={{ gap: theme.spacing.sm }}>
+                  <AppText variant="heading">Reading History</AppText>
+                  {readingHistory.length === 0 ? (
+                    <AppText variant="caption" tone="muted">
+                      Tap Save after updating your chapter or page to record reading history
+                      locally.
+                    </AppText>
+                  ) : (
+                    readingHistory.slice(0, 6).map((s) => (
+                      <View
+                        key={s.id}
+                        style={{
+                          flexDirection: 'row',
+                          justifyContent: 'space-between',
+                          borderBottomWidth: 1,
+                          borderBottomColor: theme.colors.border,
+                          paddingVertical: 6,
+                        }}
+                      >
+                        <AppText variant="bodySmall">{s.startLocator || 'Reading session'}</AppText>
+                        <AppText variant="caption" tone="muted">
+                          {new Date(s.startedAt).toLocaleDateString()}
+                        </AppText>
+                      </View>
+                    ))
+                  )}
+                </View>
+              </Surface>
+            </ScrollView>
           ) : book?.format === 'pdf' ? (
             <View style={{ flex: 1 }}>
               {!pdfHasTextLayer ? (
                 <View
                   style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
                     backgroundColor: theme.colors.surfaceSubtle,
                     paddingVertical: 6,
                     paddingHorizontal: theme.spacing.lg,
@@ -825,9 +1079,29 @@ export default function ReaderScreen(): React.JSX.Element {
                     borderBottomColor: theme.colors.border,
                   }}
                 >
-                  <AppText variant="caption" tone="warning">
-                    Scanned page — no embedded text layer detected (OCR planned for Phase 6).
+                  <AppText variant="caption" tone="warning" style={{ flex: 1 }}>
+                    Scanned page — no embedded text layer detected.
                   </AppText>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      pdfWebViewRef.current?.injectJavaScript(
+                        'if (window.__IQRA_PDF__ && window.__IQRA_PDF__.captureCurrentPage) { window.__IQRA_PDF__.captureCurrentPage(); } true;'
+                      );
+                    }}
+                    style={[
+                      styles.selAction,
+                      {
+                        backgroundColor: theme.colors.accent,
+                        borderRadius: theme.radii.sm,
+                      },
+                    ]}
+                  >
+                    <Camera size={14} color={theme.colors.onAccent} strokeWidth={1.75} />
+                    <AppText variant="caption" tone="onAccent">
+                      OCR Page
+                    </AppText>
+                  </Pressable>
                 </View>
               ) : null}
               <WebView
@@ -871,6 +1145,7 @@ export default function ReaderScreen(): React.JSX.Element {
                   if (!book || !selectedText.trim()) return;
                   const locatorVal =
                     book.format === 'epub' && selectionCfi ? selectionCfi : currentLocator.value;
+                  setExplainIsVoice(false);
                   setExplainContext({
                     bookId: book.id,
                     bookTitle: book.title,
@@ -997,12 +1272,21 @@ export default function ReaderScreen(): React.JSX.Element {
         </View>
 
         {isTabletSplit ? (
-          <View style={styles.splitInspector}>
+          <View style={[styles.splitInspector, { width: wideInspector ? 460 : 350 }]}>
             {explainContext ? (
               <ExplainSheet
                 context={explainContext}
-                onClose={() => setExplainContext(null)}
+                isVoiceQuestion={explainIsVoice}
+                onClose={() => {
+                  setExplainContext(null);
+                  setExplainIsVoice(false);
+                }}
                 onSaved={() => showNotice('Explanation saved privately.')}
+                onNotesChanged={() => {
+                  if (book) {
+                    void listNotes(book.id).then((list) => setNotes(list));
+                  }
+                }}
               />
             ) : (
               inspectorElement
@@ -1039,12 +1323,118 @@ export default function ReaderScreen(): React.JSX.Element {
             <View style={[styles.modalExplainSheet, { borderTopColor: theme.colors.border }]}>
               <ExplainSheet
                 context={explainContext}
-                onClose={() => setExplainContext(null)}
+                isVoiceQuestion={explainIsVoice}
+                onClose={() => {
+                  setExplainContext(null);
+                  setExplainIsVoice(false);
+                }}
                 onSaved={() => showNotice('Explanation saved privately.')}
+                onNotesChanged={() => {
+                  if (book) {
+                    void listNotes(book.id).then((list) => setNotes(list));
+                  }
+                }}
               />
             </View>
           </View>
         </Modal>
+      ) : null}
+
+      <Modal
+        visible={voiceModalOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setVoiceModalOpen(false)}
+      >
+        <View style={styles.modalInspectorBackdrop}>
+          <View
+            style={{
+              backgroundColor: theme.colors.surface,
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+              maxHeight: '85%',
+              paddingBottom: Math.max(insets.bottom, theme.spacing.lg),
+            }}
+          >
+            <ScrollView
+              contentContainerStyle={{ padding: theme.spacing.lg }}
+              keyboardShouldPersistTaps="handled"
+            >
+              <VoiceComposer
+                bookId={book?.id ?? null}
+                bookTitle={book?.title ?? null}
+                chapterLabel={currentLocator.label}
+                locatorType={currentLocator.type}
+                locatorValue={currentLocator.value}
+                onClose={() => setVoiceModalOpen(false)}
+                onNotesChanged={() => {
+                  if (book) {
+                    void listNotes(book.id).then((list) => setNotes(list));
+                  }
+                }}
+                onAskAi={(spokenQuestion) => {
+                  if (!book) return;
+                  setVoiceModalOpen(false);
+                  setExplainIsVoice(true);
+                  setExplainContext({
+                    bookId: book.id,
+                    bookTitle: book.title,
+                    bookAuthor: book.author,
+                    bookEdition: book.edition,
+                    chapterLabel: currentLocator.label,
+                    locatorType: currentLocator.type,
+                    locatorValue: currentLocator.value,
+                    selectedText: spokenQuestion,
+                  });
+                }}
+              />
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {book ? (
+        <OcrCaptureModal
+          visible={ocrModalOpen}
+          bookId={book.id}
+          bookTitle={book.title}
+          bookEdition={book.edition}
+          chapterLabel={currentLocator.label}
+          locatorType={currentLocator.type}
+          locatorValue={currentLocator.value}
+          initialBase64={pdfOcrBase64}
+          initialSourceLabel={pdfOcrLabel}
+          onClose={() => {
+            setOcrModalOpen(false);
+            setPdfOcrBase64(null);
+            setPdfOcrLabel(null);
+          }}
+          onExplainText={(text) => {
+            setExplainIsVoice(false);
+            setExplainContext({
+              bookId: book.id,
+              bookTitle: book.title,
+              bookAuthor: book.author,
+              bookEdition: book.edition,
+              chapterLabel: currentLocator.label,
+              locatorType: currentLocator.type,
+              locatorValue: currentLocator.value,
+              selectedText: text,
+            });
+          }}
+          onSaveToNotes={async (title, body) => {
+            const created = await addNote({
+              bookId: book.id,
+              title,
+              body,
+              locatorType: currentLocator.type,
+              locatorValue: currentLocator.value,
+              chapterLabel: currentLocator.label,
+            });
+            setNotes((prev) => [created, ...prev]);
+          }}
+          onNotice={showNotice}
+        />
       ) : null}
     </View>
   );

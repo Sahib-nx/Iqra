@@ -619,6 +619,112 @@ export async function removeNote(
   ]);
 }
 
+export async function listNotesPrioritizingBook(
+  currentBookId?: string | null,
+  dbOverride?: SQLiteDatabase
+): Promise<NoteRecord[]> {
+  const db = dbOverride ?? (await getDatabase());
+  const rows = currentBookId
+    ? await db.getAllAsync<NoteRow>(
+        `SELECT * FROM notes
+         WHERE owner_id = ?
+         ORDER BY CASE WHEN book_id = ? THEN 0 ELSE 1 END, updated_at DESC
+         LIMIT 100`,
+        [GUEST_USER_ID, currentBookId]
+      )
+    : await db.getAllAsync<NoteRow>(
+        'SELECT * FROM notes WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 100',
+        [GUEST_USER_ID]
+      );
+
+  return rows.map((r) => ({
+    id: r.id,
+    ownerId: r.owner_id,
+    bookId: r.book_id,
+    title: r.title,
+    body: r.body,
+    noteType: r.note_type,
+    visibility: 'private',
+    locatorType: r.locator_type,
+    locatorValue: r.locator_value,
+    chapterLabel: r.chapter_label,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export async function updateNote(
+  input: {
+    noteId: string;
+    title?: string;
+    body: string;
+  },
+  dbOverride?: SQLiteDatabase
+): Promise<NoteRecord> {
+  const db = dbOverride ?? (await getDatabase());
+  const trimmedBody = input.body.trim();
+  if (!trimmedBody) {
+    throw new Error('Note text cannot be empty.');
+  }
+  const existing = await db.getFirstAsync<NoteRow>(
+    'SELECT * FROM notes WHERE id = ? AND owner_id = ?',
+    [input.noteId, GUEST_USER_ID]
+  );
+  if (!existing) {
+    throw new Error('Note not found.');
+  }
+  const nextTitle = input.title !== undefined ? input.title.trim() : existing.title;
+  const timestamp = nowIso();
+  await db.runAsync(
+    `UPDATE notes
+     SET title = ?, body = ?, updated_at = ?
+     WHERE id = ? AND owner_id = ?`,
+    [nextTitle, trimmedBody, timestamp, input.noteId, GUEST_USER_ID]
+  );
+  return {
+    id: existing.id,
+    ownerId: existing.owner_id,
+    bookId: existing.book_id,
+    title: nextTitle,
+    body: trimmedBody,
+    noteType: existing.note_type,
+    visibility: 'private',
+    locatorType: existing.locator_type,
+    locatorValue: existing.locator_value,
+    chapterLabel: existing.chapter_label,
+    createdAt: existing.created_at,
+    updatedAt: timestamp,
+  };
+}
+
+/**
+ * Appends new content to an existing note without overwriting prior text.
+ */
+export async function appendToNote(
+  input: {
+    noteId: string;
+    addition: string;
+  },
+  dbOverride?: SQLiteDatabase
+): Promise<NoteRecord> {
+  const db = dbOverride ?? (await getDatabase());
+  const cleanAddition = input.addition.trim();
+  if (!cleanAddition) {
+    throw new Error('Cannot append empty content to note.');
+  }
+  const existing = await db.getFirstAsync<NoteRow>(
+    'SELECT * FROM notes WHERE id = ? AND owner_id = ?',
+    [input.noteId, GUEST_USER_ID]
+  );
+  if (!existing) {
+    throw new Error('Selected note could not be found.');
+  }
+  const merged = existing.body.trim()
+    ? `${existing.body.trimEnd()}\n\n---\n\n${cleanAddition}`
+    : cleanAddition;
+  return updateNote({ noteId: input.noteId, body: merged }, db);
+}
+
 export async function loadReaderPreferences(
   dbOverride?: SQLiteDatabase
 ): Promise<ReaderPreferences> {
@@ -663,4 +769,104 @@ export async function saveReaderPreferences(
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     [JSON.stringify(prefs), nowIso()]
   );
+}
+
+/**
+ * Persists opt-in diagnostics/crash-reporting consent (strictly OFF by default).
+ */
+export async function loadTelemetryOptIn(dbOverride?: SQLiteDatabase): Promise<boolean> {
+  const db = dbOverride ?? (await getDatabase());
+  const row = await db.getFirstAsync<{ value: string }>(
+    "SELECT value FROM app_preferences WHERE key = 'telemetry_opt_in'"
+  );
+  return row?.value === 'true';
+}
+
+export async function saveTelemetryOptIn(
+  enabled: boolean,
+  dbOverride?: SQLiteDatabase
+): Promise<void> {
+  const db = dbOverride ?? (await getDatabase());
+  await db.runAsync(
+    `INSERT INTO app_preferences (key, value, updated_at)
+     VALUES ('telemetry_opt_in', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [enabled ? 'true' : 'false', nowIso()]
+  );
+}
+
+export interface ReadingSessionRecord {
+  id: string;
+  userId: string;
+  bookId: string;
+  startedAt: string;
+  endedAt: string | null;
+  startLocator: string | null;
+  endLocator: string | null;
+}
+
+export async function recordReadingSession(
+  input: {
+    bookId: string;
+    startLocator: string;
+    endLocator?: string | null;
+    endedAt?: string | null;
+  },
+  dbOverride?: SQLiteDatabase
+): Promise<ReadingSessionRecord> {
+  const db = dbOverride ?? (await getDatabase());
+  const id = newId();
+  const startedAt = nowIso();
+  const endedAt = input.endedAt ?? startedAt;
+  const endLocator = input.endLocator ?? input.startLocator;
+
+  await db.runAsync(
+    `INSERT INTO reading_sessions (id, user_id, book_id, started_at, ended_at, start_locator, end_locator)
+     VALUES (?, ?, ?, ?, ?, ?, ?);`,
+    [id, GUEST_USER_ID, input.bookId, startedAt, endedAt, input.startLocator, endLocator]
+  );
+
+  return {
+    id,
+    userId: GUEST_USER_ID,
+    bookId: input.bookId,
+    startedAt,
+    endedAt,
+    startLocator: input.startLocator,
+    endLocator,
+  };
+}
+
+export async function listReadingSessions(
+  bookId: string,
+  limit = 15,
+  dbOverride?: SQLiteDatabase
+): Promise<ReadingSessionRecord[]> {
+  const db = dbOverride ?? (await getDatabase());
+  const rows = await db.getAllAsync<{
+    id: string;
+    user_id: string;
+    book_id: string;
+    started_at: string;
+    ended_at: string | null;
+    start_locator: string | null;
+    end_locator: string | null;
+  }>(
+    `SELECT id, user_id, book_id, started_at, ended_at, start_locator, end_locator
+     FROM reading_sessions
+     WHERE user_id = ? AND book_id = ?
+     ORDER BY started_at DESC
+     LIMIT ?;`,
+    [GUEST_USER_ID, bookId, limit]
+  );
+
+  return rows.map((r) => ({
+    id: r.id,
+    userId: r.user_id,
+    bookId: r.book_id,
+    startedAt: r.started_at,
+    endedAt: r.ended_at,
+    startLocator: r.start_locator,
+    endLocator: r.end_locator,
+  }));
 }

@@ -1,0 +1,354 @@
+name: Release Android Native APK (EAS + GitHub Releases)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'EAS Android build profile (production = direct APK, production-play = Play AAB)'
+        required: true
+        type: choice
+        default: production
+        options:
+          - preview
+          - production
+          - production-play
+      version_name:
+        description: 'Semantic version name (e.g. 0.2.0)'
+        required: true
+        type: string
+      version_code:
+        description: 'Strictly increasing integer Android versionCode (e.g. 2)'
+        required: true
+        type: string
+      release_notes:
+        description: 'User-facing changelog shown inside the in-app Update Available banner'
+        required: true
+        type: string
+      is_mandatory:
+        description: 'Mark update as mandatory (security / breaking backend change)'
+        required: false
+        type: boolean
+        default: false
+      force_rebuild:
+        description: 'Recovery override: allow rebuild even if native runtime fingerprint matches latest release'
+        required: false
+        type: boolean
+        default: false
+      force_rebuild_reason:
+        description: 'Required when force_rebuild=true (documents recovery reason)'
+        required: false
+        type: string
+      publish_github_release:
+        description: 'Publish APK and update-manifest.json to GitHub Releases (direct/preview only)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-android-${{ inputs.profile }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight Checks & Version/Fingerprint Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      runtime_fingerprint: ${{ steps.fp.outputs.hash }}
+      distribution_mode: ${{ steps.meta.outputs.distribution_mode }}
+      channel: ${{ steps.meta.outputs.channel }}
+      manifest_filename: ${{ steps.meta.outputs.manifest_filename }}
+      apk_tag: ${{ steps.meta.outputs.apk_tag }}
+      apk_filename: ${{ steps.meta.outputs.apk_filename }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Validate release inputs
+        id: meta
+        env:
+          INPUT_PROFILE: ${{ inputs.profile }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_PUBLISH_GH: ${{ inputs.publish_github_release }}
+          INPUT_FORCE: ${{ inputs.force_rebuild }}
+          INPUT_FORCE_REASON: ${{ inputs.force_rebuild_reason }}
+        run: |
+          if ! echo "$INPUT_VERSION_CODE" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "::error::version_code must be a positive integer (got $INPUT_VERSION_CODE)."
+            exit 1
+          fi
+          if ! echo "$INPUT_VERSION_NAME" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "::error::version_name must follow semver (got $INPUT_VERSION_NAME)."
+            exit 1
+          fi
+          if [ "$INPUT_PROFILE" = "production-play" ] && [ "$INPUT_PUBLISH_GH" = "true" ]; then
+            echo "::error::Play AAB builds (production-play) cannot be published as direct GitHub Release APKs."
+            exit 1
+          fi
+          if [ "$INPUT_FORCE" = "true" ] && [ -z "$INPUT_FORCE_REASON" ]; then
+            echo "::error::force_rebuild=true requires a non-empty force_rebuild_reason."
+            exit 1
+          fi
+          DIST="direct"
+          CH="production"
+          MANIFEST_FILE="update-manifest.json"
+          TAG="v${INPUT_VERSION_NAME}-code${INPUT_VERSION_CODE}"
+          FILE="iqra-${INPUT_VERSION_NAME}-code${INPUT_VERSION_CODE}.apk"
+          if [ "$INPUT_PROFILE" = "production-play" ]; then
+            DIST="play"
+          elif [ "$INPUT_PROFILE" = "preview" ]; then
+            CH="preview"
+            MANIFEST_FILE="update-manifest-preview.json"
+            TAG="preview-v${INPUT_VERSION_NAME}-code${INPUT_VERSION_CODE}"
+            FILE="iqra-preview-${INPUT_VERSION_NAME}-code${INPUT_VERSION_CODE}.apk"
+          fi
+          echo "distribution_mode=$DIST" >> "$GITHUB_OUTPUT"
+          echo "channel=$CH" >> "$GITHUB_OUTPUT"
+          echo "manifest_filename=$MANIFEST_FILE" >> "$GITHUB_OUTPUT"
+          echo "apk_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run quality & compatibility gates
+        run: |
+          npm run workflows:validate
+          npm run typecheck
+          npm run lint
+          npm test -- --ci
+          npx expo-doctor
+
+      - name: Compute native runtime fingerprint
+        id: fp
+        env:
+          EXPO_PUBLIC_APP_ENV: ${{ steps.meta.outputs.channel }}
+          IQRA_DISTRIBUTION_MODE: ${{ steps.meta.outputs.distribution_mode }}
+          IQRA_APP_VERSION: ${{ inputs.version_name }}
+          IQRA_ANDROID_VERSION_CODE: ${{ inputs.version_code }}
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+        run: |
+          FP=$(node -e "const { execSync } = require('node:child_process'); const out = JSON.parse(execSync('npx @expo/fingerprint fingerprint:generate', { encoding: 'utf8' })); console.log(out.hash ?? '');")
+          if [ -z "$FP" ]; then
+            echo "::error::Failed to generate native runtime fingerprint."
+            exit 1
+          fi
+          echo "hash=$FP" >> "$GITHUB_OUTPUT"
+          echo "Computed runtime fingerprint: $FP"
+
+      - name: Prevent accidental release tag overwrite & enforce version/fingerprint rules
+        if: inputs.profile == 'production' || inputs.publish_github_release == true
+        env:
+          LATEST_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
+          TAG_CHECK_URL: https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ steps.meta.outputs.apk_tag }}
+          NEW_CODE: ${{ inputs.version_code }}
+          NEW_FP: ${{ steps.fp.outputs.hash }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          INPUT_PROFILE: ${{ inputs.profile }}
+          INPUT_PUBLISH_GH: ${{ inputs.publish_github_release }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node -e '
+            const headers = { Accept: "application/vnd.github+json", Authorization: "Bearer " + process.env.GITHUB_TOKEN };
+            async function run() {
+              if (process.env.INPUT_PUBLISH_GH === "true") {
+                const tagRes = await fetch(process.env.TAG_CHECK_URL, { headers });
+                if (tagRes.ok) {
+                  console.error("Release tag already exists — refusing to overwrite an immutable release.");
+                  process.exit(1);
+                }
+              }
+              if (process.env.INPUT_PROFILE !== "production") return;
+              const res = await fetch(process.env.LATEST_MANIFEST_URL);
+              if (res.status === 404) {
+                console.log("No previous production GitHub Release manifest found — treating as first baseline release.");
+                return;
+              }
+              if (!res.ok) {
+                console.error("Cannot prove monotonicity: manifest endpoint returned HTTP " + res.status);
+                process.exit(1);
+              }
+              const prev = await res.json();
+              const newCode = Number(process.env.NEW_CODE);
+              const newFp = process.env.NEW_FP;
+              const force = process.env.FORCE_REBUILD === "true";
+              if (Number.isInteger(prev.versionCode) && newCode <= prev.versionCode) {
+                console.error("Monotonicity violation: versionCode " + newCode + " <= previous " + prev.versionCode);
+                process.exit(1);
+              }
+              if (prev.runtimeVersion === newFp && !force) {
+                console.error("Native fingerprint unchanged (" + newFp + "). Use release-ota.yml for JS-only updates, or set force_rebuild=true with force_rebuild_reason.");
+                process.exit(1);
+              }
+              console.log("Preflight passed: previous v" + prev.versionName + " (code " + prev.versionCode + ", fp " + String(prev.runtimeVersion).slice(0, 12) + ")");
+            }
+            run().catch((err) => { console.error("Preflight check failed:", err.message); process.exit(1); });
+          '
+
+  build-and-release:
+    name: EAS Remote Build & GitHub Release (${{ inputs.profile }})
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ inputs.profile == 'preview' && 'preview' || 'production' }}
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Expo & EAS CLI
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Validate EAS token & project ID
+        env:
+          HAS_EXPO_TOKEN: ${{ secrets.EXPO_TOKEN != '' }}
+          EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+        run: |
+          if [ "$HAS_EXPO_TOKEN" != "true" ]; then
+            echo "::error::Missing EXPO_TOKEN secret."
+            exit 1
+          fi
+          if [ -z "$EAS_PROJECT_ID" ]; then
+            echo "::error::Missing EXPO_PUBLIC_EAS_PROJECT_ID variable."
+            exit 1
+          fi
+
+      - name: Run remote EAS Android build
+        id: eas
+        env:
+          IQRA_DISTRIBUTION_MODE: ${{ needs.preflight.outputs.distribution_mode }}
+          IQRA_APP_VERSION: ${{ inputs.version_name }}
+          IQRA_ANDROID_VERSION_CODE: ${{ inputs.version_code }}
+          EXPO_PUBLIC_APP_ENV: ${{ needs.preflight.outputs.channel }}
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_DISTRIBUTION_MODE: ${{ needs.preflight.outputs.distribution_mode }}
+          EXPO_PUBLIC_SUPABASE_URL: ${{ vars.EXPO_PUBLIC_SUPABASE_URL }}
+          EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ vars.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          EXPO_PUBLIC_UPDATE_MANIFEST_URL: ${{ needs.preflight.outputs.channel == 'production' && format('https://github.com/{0}/releases/latest/download/update-manifest.json', github.repository) || vars.EXPO_PUBLIC_PREVIEW_MANIFEST_URL }}
+          EXPO_PUBLIC_UPDATE_TRUSTED_ORIGINS: https://github.com,https://objects.githubusercontent.com,https://release-assets.githubusercontent.com
+          BUILD_PROFILE: ${{ inputs.profile }}
+        run: |
+          eas build \
+            --platform android \
+            --profile "$BUILD_PROFILE" \
+            --non-interactive \
+            --json \
+            --wait > eas-build-result.json
+          ARTIFACT_URL=$(node -e "const r = JSON.parse(require('node:fs').readFileSync('eas-build-result.json','utf8')); const b = Array.isArray(r) ? r[0] : r; console.log(b?.artifacts?.buildUrl ?? b?.artifacts?.applicationArchiveUrl ?? '');")
+          BUILD_ID=$(node -e "const r = JSON.parse(require('node:fs').readFileSync('eas-build-result.json','utf8')); const b = Array.isArray(r) ? r[0] : r; console.log(b?.id ?? '');")
+          if [ -z "$ARTIFACT_URL" ]; then
+            echo "::error::EAS build did not return an artifact URL."
+            exit 1
+          fi
+          echo "artifact_url=$ARTIFACT_URL" >> "$GITHUB_OUTPUT"
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Download signed APK, verify signer, & generate isolated manifest
+        if: inputs.profile != 'production-play'
+        env:
+          ARTIFACT_URL: ${{ steps.eas.outputs.artifact_url }}
+          APK_FILENAME: ${{ needs.preflight.outputs.apk_filename }}
+          MANIFEST_FILENAME: ${{ needs.preflight.outputs.manifest_filename }}
+          APK_TAG: ${{ needs.preflight.outputs.apk_tag }}
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
+          REPO: ${{ github.repository }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          RUNTIME_FP: ${{ needs.preflight.outputs.runtime_fingerprint }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          IS_MANDATORY: ${{ inputs.is_mandatory }}
+          EXPECTED_SIGNER: ${{ vars.EXPO_PUBLIC_EXPECTED_SIGNER_SHA256 }}
+        run: |
+          mkdir -p dist
+          curl --fail --location --proto '=https' --output "dist/$APK_FILENAME" "$ARTIFACT_URL"
+          if [ -n "$EXPECTED_SIGNER" ] && command -v apksigner >/dev/null 2>&1; then
+            ACTUAL_CERT=$(apksigner verify --print-certs "dist/$APK_FILENAME" | grep -i "SHA-256 digest" | head -n1 | awk '{print tolower($NF)}')
+            if [ -n "$ACTUAL_CERT" ] && [ "$ACTUAL_CERT" != "$(echo "$EXPECTED_SIGNER" | tr '[:upper:]' '[:lower:]')" ]; then
+              echo "::error::APK signer mismatch! actual=$ACTUAL_CERT expected=$EXPECTED_SIGNER"
+              exit 1
+            fi
+            echo "Verified APK signer matches EXPO_PUBLIC_EXPECTED_SIGNER_SHA256."
+          fi
+          SIGNER_ARG=""
+          if [ -n "$EXPECTED_SIGNER" ]; then
+            SIGNER_ARG="--expected-signer-sha256 $EXPECTED_SIGNER"
+          fi
+          # shellcheck disable=SC2086
+          node scripts/generate-update-manifest.mjs \
+            --version-name "$VERSION_NAME" \
+            --version-code "$VERSION_CODE" \
+            --runtime-version "$RUNTIME_FP" \
+            --channel "$CHANNEL" \
+            --apk-path "dist/$APK_FILENAME" \
+            --apk-url "https://github.com/${REPO}/releases/download/${APK_TAG}/${APK_FILENAME}" \
+            --release-notes "$RELEASE_NOTES" \
+            --mandatory "$IS_MANDATORY" \
+            $SIGNER_ARG \
+            --out "dist/$MANIFEST_FILENAME" \
+            --checksums-out "dist/SHA256SUMS.txt"
+
+      - name: Upload build metadata artifact
+        if: inputs.profile != 'production-play'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iqra-manifest-${{ needs.preflight.outputs.apk_tag }}
+          path: |
+            dist/${{ needs.preflight.outputs.manifest_filename }}
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish APK and update manifest to GitHub Releases
+        if: inputs.publish_github_release == true && inputs.profile != 'production-play'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.preflight.outputs.apk_tag }}
+          name: Iqra v${{ inputs.version_name }} (code ${{ inputs.version_code }}) [${{ needs.preflight.outputs.channel }}]
+          body: ${{ inputs.release_notes }}
+          prerelease: ${{ inputs.profile == 'preview' }}
+          make_latest: ${{ inputs.profile == 'production' && 'true' || 'false' }}
+          files: |
+            dist/${{ needs.preflight.outputs.apk_filename }}
+            dist/${{ needs.preflight.outputs.manifest_filename }}
+            dist/SHA256SUMS.txt
+
+      - name: Write job summary
+        env:
+          PROFILE: ${{ inputs.profile }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          RUNTIME_FP: ${{ needs.preflight.outputs.runtime_fingerprint }}
+          BUILD_ID: ${{ steps.eas.outputs.build_id }}
+          PUBLISHED: ${{ inputs.publish_github_release }}
+          APK_TAG: ${{ needs.preflight.outputs.apk_tag }}
+        run: |
+          {
+            echo "## Native Android Release Summary"
+            echo "- **Profile:** \`$PROFILE\`"
+            echo "- **Version:** \`v$VERSION_NAME\` (code \`$VERSION_CODE\`)"
+            echo "- **Runtime Fingerprint:** \`$RUNTIME_FP\`"
+            echo "- **EAS Build ID:** \`$BUILD_ID\`"
+            echo "- **Tag:** \`$APK_TAG\`"
+            echo "- **GitHub Release Published:** \`$PUBLISHED\`"
+          } >> "$GITHUB_STEP_SUMMARY"

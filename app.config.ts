@@ -1,28 +1,46 @@
 import type { ExpoConfig, ConfigContext } from 'expo/config';
 
 const APP_ENV = process.env.EXPO_PUBLIC_APP_ENV ?? 'development';
+const DISTRIBUTION_MODE = process.env.IQRA_DISTRIBUTION_MODE === 'play' ? 'play' : 'direct';
+const APP_VERSION = process.env.IQRA_APP_VERSION?.trim() || '0.1.0';
+const parsedVersionCode = Number.parseInt(process.env.IQRA_ANDROID_VERSION_CODE ?? '1', 10);
+const ANDROID_VERSION_CODE =
+  Number.isInteger(parsedVersionCode) && parsedVersionCode >= 1 ? parsedVersionCode : 1;
+const EAS_PROJECT_ID = process.env.EXPO_PUBLIC_EAS_PROJECT_ID?.trim() || '';
+const UPDATES_ENABLED = EAS_PROJECT_ID.length > 0;
+const UPDATE_CHANNEL =
+  APP_ENV === 'production' ? 'production' : APP_ENV === 'preview' ? 'preview' : 'development';
 
 export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: APP_ENV === 'production' ? 'Iqra' : APP_ENV === 'preview' ? 'Iqra Preview' : 'Iqra Dev',
   slug: 'iqra',
-  version: '0.1.0',
+  version: APP_VERSION,
   // Allow portrait and landscape for first-class phone and tablet layouts.
   orientation: 'default',
   icon: './assets/images/icon.png',
   scheme: 'iqra',
   userInterfaceStyle: 'automatic',
-  // Provisional runtime compatibility policy: hash native project surface
-  // automatically so future OTA updates only ship to compatible binaries.
+  // Fingerprint-based runtime compatibility: hashes native project surface
+  // automatically so OTA updates only ship to compatible native binaries.
   runtimeVersion: {
     policy: 'fingerprint',
   },
-  // OTA publishing is intentionally disabled in Phase 0 until an update host
-  // and signing strategy are approved and verified.
-  updates: {
-    enabled: false,
-    checkAutomatically: 'NEVER',
-  },
+  // Silent background OTA updates activate automatically once an EAS Project ID
+  // is configured. `fallbackToCacheTimeout: 0` guarantees cold launches never
+  // block on the network; updates apply on the next natural cold restart.
+  updates: UPDATES_ENABLED
+    ? {
+        enabled: true,
+        url: `https://u.expo.dev/${EAS_PROJECT_ID}`,
+        checkAutomatically: 'ON_LOAD',
+        fallbackToCacheTimeout: 0,
+      }
+    : {
+        enabled: false,
+        checkAutomatically: 'NEVER',
+        fallbackToCacheTimeout: 0,
+      },
   ios: {
     bundleIdentifier: 'com.iqra.app',
     supportsTablet: true,
@@ -34,7 +52,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   android: {
     // Provisional Android application ID (confirm before first store/public release).
     package: 'com.iqra.app',
-    versionCode: 1,
+    versionCode: ANDROID_VERSION_CODE,
     adaptiveIcon: {
       backgroundColor: '#F6F2E9',
       foregroundImage: './assets/images/android-icon-foreground.png',
@@ -55,6 +73,30 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       },
     ],
     [
+      'expo-audio',
+      {
+        microphonePermission:
+          'Allow Iqra to record voice questions for reading-companion transcription.',
+        enableBackgroundRecording: false,
+      },
+    ],
+    [
+      'expo-image-picker',
+      {
+        photosPermission:
+          'Allow Iqra to select a book-page photo for optional OCR text extraction.',
+        cameraPermission:
+          'Allow Iqra to capture a printed book page for optional OCR text extraction.',
+        microphonePermission: false,
+      },
+    ],
+    [
+      './plugins/withIqraPackageInstaller',
+      {
+        distributionMode: DISTRIBUTION_MODE,
+      },
+    ],
+    [
       'expo-splash-screen',
       {
         backgroundColor: '#F6F2E9',
@@ -68,6 +110,14 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   extra: {
     appEnv: APP_ENV,
-    distributionMode: process.env.IQRA_DISTRIBUTION_MODE ?? 'direct',
+    updateChannel: UPDATE_CHANNEL,
+    distributionMode: DISTRIBUTION_MODE,
+    updateManifestUrl: process.env.EXPO_PUBLIC_UPDATE_MANIFEST_URL ?? '',
+    updateTrustedOrigins: process.env.EXPO_PUBLIC_UPDATE_TRUSTED_ORIGINS ?? '',
+    // Signer continuity is verified directly against the installed Android app's
+    // signing certificate via IqraInstallerModule.getInstalledSignerSha256(), so
+    // signer config never needs to mutate app.config.ts or alter OTA fingerprints.
+    crashReportUrl: process.env.EXPO_PUBLIC_CRASH_REPORT_URL ?? '',
+    ...(EAS_PROJECT_ID ? { eas: { projectId: EAS_PROJECT_ID } } : {}),
   },
 });

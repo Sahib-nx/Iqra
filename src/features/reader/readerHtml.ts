@@ -763,6 +763,24 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
           allHighlights = byPageMap || {};
           applyPdfPageHighlights(currentPage);
         },
+        captureCurrentPage: function () {
+          try {
+            var canvas = document.getElementById('pdf-canvas');
+            if (!canvas || canvas.width === 0 || canvas.height === 0) {
+              post({ type: 'error', message: 'Wait for the page to finish rendering before running OCR.' });
+              return;
+            }
+            var dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+            post({
+              type: 'pageCaptured',
+              page: currentPage,
+              base64: dataUrl,
+              mimeType: 'image/jpeg'
+            });
+          } catch (e) {
+            post({ type: 'error', message: 'Could not capture rendered PDF page for OCR.' });
+          }
+        },
         resetChunks: function () {
           base64Chunks = [];
         },

@@ -187,6 +187,25 @@ export default function HomeScreen(): React.JSX.Element {
         </View>
       ) : null}
 
+      {/* Seerah & History Explorer entry (keeps primary 5-tab bar unchanged) */}
+      <Surface variant="bordered" padding="lg">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Open Seerah and History Explorer"
+          onPress={() => router.push('/history' as never)}
+          style={{ gap: 4 }}
+        >
+          <AppText variant="caption" tone="highlight">
+            SEERAH & HISTORY EXPLORER
+          </AppText>
+          <AppText variant="heading">Timeline, People & Places</AppText>
+          <AppText variant="bodySmall" tone="secondary">
+            Source-grounded chronological outline with explicit uncertainty notes and differing
+            reports shown separately.
+          </AppText>
+        </Pressable>
+      </Surface>
+
       {/* Typography Verification Strip (reflects live Urdu Nastaliq/Naskh setting) */}
       <Surface variant="subtle" padding="lg">
         <View style={{ gap: theme.spacing.xs }}>

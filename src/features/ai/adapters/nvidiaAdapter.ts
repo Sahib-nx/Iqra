@@ -4,7 +4,7 @@ import type {
   ProviderGenerateInput,
   ProviderGenerateOutput,
 } from './geminiAdapter';
-import { executeJsonRequest, mapHttpStatusToError } from './sseTransport';
+import { executeJsonRequest, executeXhrRequest, mapHttpStatusToError } from './sseTransport';
 
 interface OpenAiCompatChunk {
   choices?: {
@@ -16,7 +16,8 @@ interface OpenAiCompatChunk {
 
 /**
  * Optional NVIDIA NIM adapter (OpenAI-compatible Chat Completions endpoint).
- * Gemini alone must always work when NVIDIA is unconfigured or disabled.
+ * Supports text and vision (OpenAI-compat image_url data URI) for multimodal models.
+ * Audio is never sent here (verified NIM matrix lacks Urdu ASR).
  */
 export async function generateWithNvidia(
   input: ProviderGenerateInput
@@ -24,29 +25,79 @@ export async function generateWithNvidia(
   const startMs = Date.now();
   input.onPhase?.('connecting');
 
+  const userContent: string | Record<string, unknown>[] = input.inlineMedia
+    ? [
+        { type: 'text', text: input.prompt.userPrompt },
+        {
+          type: 'image_url',
+          image_url: {
+            url: `data:${input.inlineMedia.mimeType};base64,${input.inlineMedia.data}`,
+          },
+        },
+      ]
+    : input.prompt.userPrompt;
+
+  const useStreaming = Boolean(input.enableStreaming && !input.inlineMedia);
   const body = JSON.stringify({
     model: input.model,
     messages: [
       { role: 'system', content: input.prompt.systemPrompt },
-      { role: 'user', content: input.prompt.userPrompt },
+      { role: 'user', content: userContent },
     ],
     temperature: 0.2,
     max_tokens: input.maxOutputTokens,
-    stream: false,
+    stream: useStreaming,
   });
 
-  const res = await executeJsonRequest('nvidia', {
-    url: `${NVIDIA_API_BASE}/chat/completions`,
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${input.apiKey}`,
-      Accept: 'application/json',
-    },
-    body,
-    timeoutMs: input.timeoutMs,
-    signal: input.signal,
-  });
+  let accumulatedStreamText = '';
+  let lastFinishReason: string | null | undefined;
+  let firstTokenRecorded = false;
+
+  const res = useStreaming
+    ? await executeXhrRequest('nvidia', {
+        url: `${NVIDIA_API_BASE}/chat/completions`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${input.apiKey}`,
+          Accept: 'text/event-stream, application/json',
+        },
+        body,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+        onSseDataLine: (line) => {
+          try {
+            const chunk = JSON.parse(line) as OpenAiCompatChunk;
+            const delta = chunk.choices?.[0]?.delta?.content ?? '';
+            if (chunk.choices?.[0]?.finish_reason) {
+              lastFinishReason = chunk.choices[0].finish_reason;
+            }
+            if (delta) {
+              accumulatedStreamText += delta;
+              if (!firstTokenRecorded) {
+                firstTokenRecorded = true;
+                input.onPhase?.('receiving');
+                input.onFirstToken?.(Math.max(0, Date.now() - startMs));
+              }
+              input.onStreamDelta?.(delta, accumulatedStreamText.length);
+            }
+          } catch {
+            // Ignore partial SSE chunk
+          }
+        },
+      })
+    : await executeJsonRequest('nvidia', {
+        url: `${NVIDIA_API_BASE}/chat/completions`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${input.apiKey}`,
+          Accept: 'application/json',
+        },
+        body,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+      });
 
   if (res.status < 200 || res.status >= 300) {
     throw mapHttpStatusToError({
@@ -59,19 +110,21 @@ export async function generateWithNvidia(
 
   input.onPhase?.('validating');
 
-  let payload: OpenAiCompatChunk;
-  try {
-    payload = JSON.parse(res.rawText) as OpenAiCompatChunk;
-  } catch {
-    throw new AiProviderError({
-      kind: 'malformed_output',
-      provider: 'nvidia',
-      message: 'NVIDIA returned an unreadable response. Please retry.',
-    });
+  let finalText = accumulatedStreamText;
+  if (!res.streamed || !finalText.trim()) {
+    let payload: OpenAiCompatChunk;
+    try {
+      payload = JSON.parse(res.rawText) as OpenAiCompatChunk;
+    } catch {
+      throw new AiProviderError({
+        kind: 'malformed_output',
+        provider: 'nvidia',
+        message: 'NVIDIA returned an unreadable response. Please retry.',
+      });
+    }
+    lastFinishReason = payload.choices?.[0]?.finish_reason ?? lastFinishReason;
+    finalText = payload.choices?.[0]?.message?.content ?? '';
   }
-
-  const lastFinishReason = payload.choices?.[0]?.finish_reason;
-  const finalText = payload.choices?.[0]?.message?.content ?? '';
 
   if (!finalText.trim()) {
     throw new AiProviderError({
@@ -94,13 +147,15 @@ export async function generateWithNvidia(
   }
 
   const elapsedMs = Math.max(0, Date.now() - startMs);
-  input.onFirstToken?.(elapsedMs);
+  if (!firstTokenRecorded) {
+    input.onFirstToken?.(elapsedMs);
+  }
 
   return {
     rawText: finalText,
     model: input.model,
     timeToFirstTokenMs: elapsedMs,
-    streamed: false,
+    streamed: res.streamed && accumulatedStreamText.length > 0,
   };
 }
 

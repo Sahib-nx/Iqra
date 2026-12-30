@@ -1,0 +1,221 @@
+name: Release OTA Update (EAS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Operation to run (publish JS/asset update or rollback)'
+        required: true
+        type: choice
+        default: publish
+        options:
+          - publish
+          - rollback
+      channel:
+        description: 'Target EAS Update channel'
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - production
+      platform:
+        description: 'Target platform'
+        required: true
+        type: choice
+        default: android
+        options:
+          - android
+          - all
+      message:
+        description: 'Release message / rollback reason'
+        required: true
+        type: string
+      rollback_target:
+        description: 'For rollback only: "embedded" or a previous EAS update group ID'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-ota-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  ota:
+    name: Verify & ${{ inputs.action }} OTA (${{ inputs.channel }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.channel }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Expo & EAS CLI
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Verify required Expo configuration
+        env:
+          HAS_EXPO_TOKEN: ${{ secrets.EXPO_TOKEN != '' }}
+          EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+        run: |
+          if [ "$HAS_EXPO_TOKEN" != "true" ]; then
+            echo "::error::Missing EXPO_TOKEN repository/environment secret."
+            exit 1
+          fi
+          if [ -z "$EAS_PROJECT_ID" ]; then
+            echo "::error::Missing EXPO_PUBLIC_EAS_PROJECT_ID repository/environment variable."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run pre-release verification gates
+        if: inputs.action == 'publish'
+        run: |
+          npm run typecheck
+          npm run lint
+          npm test -- --ci
+          npx expo-doctor
+
+      - name: Compute runtime fingerprint & verify channel parity
+        id: fp
+        env:
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_APP_ENV: ${{ inputs.channel }}
+          IQRA_DISTRIBUTION_MODE: direct
+          OTA_CHANNEL: ${{ inputs.channel }}
+          OTA_ACTION: ${{ inputs.action }}
+          LATEST_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
+          PREVIEW_MANIFEST_URL: ${{ vars.EXPO_PUBLIC_PREVIEW_MANIFEST_URL }}
+        run: |
+          FP=$(node -e "const { execSync } = require('node:child_process'); const out = JSON.parse(execSync('npx @expo/fingerprint fingerprint:generate', { encoding: 'utf8' })); console.log(out.hash ?? '');")
+          if [ -z "$FP" ]; then
+            echo "::error::Could not compute @expo/fingerprint hash."
+            exit 1
+          fi
+          echo "hash=$FP" >> "$GITHUB_OUTPUT"
+          echo "Runtime fingerprint: $FP"
+
+          if [ "$OTA_ACTION" = "publish" ]; then
+            MANIFEST_URL="$LATEST_MANIFEST_URL"
+            if [ "$OTA_CHANNEL" = "preview" ]; then
+              MANIFEST_URL="$PREVIEW_MANIFEST_URL"
+            fi
+            if [ "$OTA_CHANNEL" = "production" ] || [ -n "$MANIFEST_URL" ]; then
+              FP="$FP" node -e '
+                const url = process.env.OTA_CHANNEL === "preview" ? process.env.PREVIEW_MANIFEST_URL : process.env.LATEST_MANIFEST_URL;
+                const fp = process.env.FP;
+                const ch = process.env.OTA_CHANNEL;
+                if (!url) { console.error("Missing manifest URL for channel " + ch); process.exit(1); }
+                fetch(url).then(async (res) => {
+                  if (res.status === 404) {
+                    if (ch === "production") {
+                      console.error("Cannot publish production OTA: no baseline production release manifest found.");
+                      process.exit(1);
+                    }
+                    console.log("No preview manifest yet — continuing.");
+                    return;
+                  }
+                  if (!res.ok) {
+                    console.error("Manifest parity check failed with HTTP " + res.status);
+                    process.exit(1);
+                  }
+                  const m = await res.json();
+                  if (m.channel && m.channel !== ch) {
+                    console.error("Channel mismatch: manifest channel=" + m.channel + " != " + ch);
+                    process.exit(1);
+                  }
+                  if (m.runtimeVersion !== fp) {
+                    console.error("Fingerprint mismatch: latest " + ch + " binary=" + m.runtimeVersion + " != current=" + fp + ". Run release-android-apk.yml instead.");
+                    process.exit(1);
+                  }
+                  console.log("Parity PASS: " + ch + " runtimeVersion=" + fp);
+                }).catch((err) => { console.error("Manifest check error:", err.message); process.exit(1); });
+              '
+            fi
+          fi
+
+      - name: Publish silent compatible OTA update
+        if: inputs.action == 'publish'
+        env:
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_APP_ENV: ${{ inputs.channel }}
+          EXPO_PUBLIC_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_SUPABASE_URL: ${{ vars.EXPO_PUBLIC_SUPABASE_URL }}
+          EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ vars.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          EXPO_PUBLIC_UPDATE_MANIFEST_URL: ${{ inputs.channel == 'production' && format('https://github.com/{0}/releases/latest/download/update-manifest.json', github.repository) || vars.EXPO_PUBLIC_PREVIEW_MANIFEST_URL }}
+          EXPO_PUBLIC_UPDATE_TRUSTED_ORIGINS: ${{ vars.EXPO_PUBLIC_UPDATE_TRUSTED_ORIGINS }}
+          OTA_CHANNEL: ${{ inputs.channel }}
+          OTA_PLATFORM: ${{ inputs.platform }}
+          OTA_MESSAGE: ${{ inputs.message }}
+        run: |
+          eas update \
+            --channel "$OTA_CHANNEL" \
+            --platform "$OTA_PLATFORM" \
+            --message "$OTA_MESSAGE" \
+            --non-interactive
+
+      - name: Roll back OTA update
+        if: inputs.action == 'rollback'
+        env:
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          OTA_CHANNEL: ${{ inputs.channel }}
+          OTA_PLATFORM: ${{ inputs.platform }}
+          ROLLBACK_TARGET: ${{ inputs.rollback_target }}
+          OTA_MESSAGE: ${{ inputs.message }}
+        run: |
+          if [ -z "$ROLLBACK_TARGET" ]; then
+            echo "::error::Specify rollback_target as 'embedded' or a previous EAS update group ID."
+            exit 1
+          fi
+          if [ "$ROLLBACK_TARGET" = "embedded" ]; then
+            eas update:roll-back-to-embedded \
+              --channel "$OTA_CHANNEL" \
+              --platform "$OTA_PLATFORM" \
+              --message "Rollback: $OTA_MESSAGE" \
+              --force-end-active-rollout \
+              --non-interactive
+          else
+            eas update:republish \
+              --group "$ROLLBACK_TARGET" \
+              --destination-branch "$OTA_CHANNEL" \
+              --platform "$OTA_PLATFORM" \
+              --message "Rollback: $OTA_MESSAGE" \
+              --non-interactive
+          fi
+
+      - name: Write job summary
+        env:
+          OTA_ACTION: ${{ inputs.action }}
+          OTA_CHANNEL: ${{ inputs.channel }}
+          OTA_PLATFORM: ${{ inputs.platform }}
+          OTA_MESSAGE: ${{ inputs.message }}
+          OTA_FP: ${{ steps.fp.outputs.hash }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "## EAS OTA Release Summary"
+            echo "- **Action:** \`$OTA_ACTION\`"
+            echo "- **Channel:** \`$OTA_CHANNEL\`"
+            echo "- **Platform:** \`$OTA_PLATFORM\`"
+            echo "- **Runtime Fingerprint:** \`$OTA_FP\`"
+            echo "- **Commit:** \`$COMMIT_SHA\`"
+            echo "- **Message:** $OTA_MESSAGE"
+            echo ""
+            echo "Compatible binaries download this update silently and apply it on the next natural cold restart."
+            echo "To roll back later, re-run this workflow with \`action: rollback\` and \`rollback_target: embedded\` or a previous update group ID."
+          } >> "$GITHUB_STEP_SUMMARY"

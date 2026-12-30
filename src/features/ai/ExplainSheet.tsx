@@ -6,11 +6,16 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { BookmarkPlus, RefreshCw, Send, X } from 'lucide-react-native';
+import { BookmarkPlus, FilePlus2, Mic, RefreshCw, Send, Share2, X } from 'lucide-react-native';
 
 import { AppButton } from '@/components/AppButton';
 import { AppText } from '@/components/AppText';
 import { SkeletonBlock } from '@/components/SkeletonBlock';
+import { TtsControls } from '@/features/voice/TtsControls';
+import { VoiceComposer } from '@/features/voice/VoiceComposer';
+import { SaveToNoteModal } from '@/features/voice/SaveToNoteModal';
+import { formatExplanationForNote } from '@/features/voice/noteOrganizer';
+import { ShareToRoomModal } from '@/features/rooms/ShareToRoomModal';
 import {
   addAiMessage,
   createAiConversation,
@@ -19,6 +24,7 @@ import {
   getAiUserSettings,
   saveExplanationPrivately,
 } from '@/data/sqlite/aiRepositories';
+import { saveKnowledgeItem } from '@/data/sqlite/knowledgeRepositories';
 import { aiKeyStore } from '@/services/aiKeyStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useTheme } from '@/theme/ThemeProvider';
@@ -37,8 +43,11 @@ import {
 
 export interface ExplainSheetProps {
   context: AiSourceContext;
+  /** True when opened from standalone push-to-talk voice question (honest provenance label) */
+  isVoiceQuestion?: boolean;
   onClose: () => void;
   onSaved?: () => void;
+  onNotesChanged?: () => void;
 }
 
 const DETAIL_OPTIONS: readonly { key: AiDetailLevel; label: string }[] = [
@@ -72,8 +81,10 @@ function phaseLabel(phase: StreamPhase, provider: AiProviderId): string {
 
 export function ExplainSheet({
   context,
+  isVoiceQuestion = false,
   onClose,
   onSaved,
+  onNotesChanged,
 }: ExplainSheetProps): React.JSX.Element {
   const { theme } = useTheme();
   const urduScript = usePreferencesStore((s) => s.urduScript);
@@ -97,6 +108,15 @@ export function ExplainSheet({
   const [followUpLoading, setFollowUpLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [notePickerTarget, setNotePickerTarget] = useState<{
+    title: string;
+    formattedAddition: string;
+  } | null>(null);
+  const [shareRoomTarget, setShareRoomTarget] = useState<{
+    title: string;
+    body: string;
+  } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const requestCounterRef = useRef(0);
@@ -138,6 +158,7 @@ export function ExplainSheet({
           settings: effSettings,
           preferredProvider: opts.preferredProvider,
           bypassCache: opts.bypassCache,
+          enableStreaming: true,
           signal: controller.signal,
           onPhase: (nextPhase, provider) => {
             if (!controller.signal.aborted) {
@@ -232,7 +253,7 @@ export function ExplainSheet({
     if (!result || saving) return;
     setSaving(true);
     try {
-      await saveExplanationPrivately({
+      const saved = await saveExplanationPrivately({
         bookId: context.bookId,
         bookTitle: context.bookTitle,
         bookEdition: context.bookEdition,
@@ -245,7 +266,28 @@ export function ExplainSheet({
         provider: result.provider,
         model: result.model,
       });
-      setSavedNotice('Saved privately in your local library.');
+      // Mirror into central Knowledge Vault so it is searchable offline
+      await saveKnowledgeItem({
+        sourceType: 'explanation',
+        sourceId: saved.id,
+        bookId: context.bookId,
+        bookTitle: context.bookTitle,
+        chapterLabel: context.chapterLabel,
+        locatorType: context.locatorType,
+        locatorValue: context.locatorValue,
+        title: context.chapterLabel
+          ? `${context.bookTitle} · ${context.chapterLabel}`
+          : context.bookTitle,
+        body: formatExplanationForNote({
+          context,
+          result,
+          isVoiceQuestion,
+        }),
+        topicTags: result.data.important_terms.slice(0, 4).map((t) => t.term),
+        language,
+        provenanceLabel: `AI EXPLANATION · ${result.provider === 'gemini' ? 'GEMINI' : 'NVIDIA'}`,
+      }).catch(() => {});
+      setSavedNotice('Saved privately to your Knowledge Vault.');
       onSaved?.();
     } catch {
       setSavedNotice('Could not save this explanation.');
@@ -355,7 +397,7 @@ export function ExplainSheet({
             {res.fromCache ? ' · Cached' : ''}
             {!res.fromCache && res.latencyMs > 0 ? ` · ${(res.latencyMs / 1000).toFixed(1)}s` : ''}
           </AppText>
-        </View>
+    </View>
 
         {res.usedFallback && res.fallbackReason ? (
           <View
@@ -367,7 +409,7 @@ export function ExplainSheet({
             <AppText variant="caption" tone="warning">
               {res.fallbackReason}
             </AppText>
-          </View>
+    </View>
         ) : null}
 
         <View style={[styles.ruleBlock, { borderStartColor: theme.colors.accent }]}>
@@ -377,7 +419,7 @@ export function ExplainSheet({
           <AppText variant="body" language={textLang} urduScript={script}>
             {res.data.meaning_in_context}
           </AppText>
-        </View>
+    </View>
 
         <View style={[styles.ruleBlock, { borderStartColor: theme.colors.borderStrong }]}>
           <AppText variant="caption" tone="secondary">
@@ -386,7 +428,7 @@ export function ExplainSheet({
           <AppText variant="body" language={textLang} urduScript={script}>
             {res.data.simple_explanation}
           </AppText>
-        </View>
+    </View>
 
         {res.data.example ? (
           <View style={[styles.ruleBlock, { borderStartColor: theme.colors.borderStrong }]}>
@@ -396,7 +438,7 @@ export function ExplainSheet({
             <AppText variant="bodySmall" tone="secondary" language={textLang} urduScript={script}>
               {res.data.example}
             </AppText>
-          </View>
+    </View>
         ) : null}
 
         {res.data.important_terms.length > 0 ? (
@@ -425,9 +467,9 @@ export function ExplainSheet({
                 <AppText variant="caption" tone="secondary" language={textLang} urduScript={script}>
                   {t.meaning}
                 </AppText>
-              </View>
+    </View>
             ))}
-          </View>
+    </View>
         ) : null}
 
         {res.data.source_claims.length > 0 ? (
@@ -472,10 +514,10 @@ export function ExplainSheet({
                   <AppText variant="caption" tone="secondary" language={textLang} urduScript={script}>
                     {claim.claim}
                   </AppText>
-                </View>
+    </View>
               );
             })}
-          </View>
+    </View>
         ) : null}
 
         {res.data.uncertainty_note ? (
@@ -486,7 +528,7 @@ export function ExplainSheet({
             <AppText variant="caption" tone="secondary" language={textLang} urduScript={script}>
               {res.data.uncertainty_note}
             </AppText>
-          </View>
+    </View>
         ) : null}
 
         {res.data.scholar_referral_note ? (
@@ -497,9 +539,9 @@ export function ExplainSheet({
             <AppText variant="caption" tone="secondary" language={textLang} urduScript={script}>
               {res.data.scholar_referral_note}
             </AppText>
-          </View>
+    </View>
         ) : null}
-      </View>
+    </View>
     );
   };
 
@@ -526,7 +568,7 @@ export function ExplainSheet({
             {context.bookEdition ? ` · ${context.bookEdition}` : ''}
             {context.chapterLabel ? ` · ${context.chapterLabel}` : ''}
           </AppText>
-        </View>
+    </View>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Close AI explanation"
@@ -538,7 +580,7 @@ export function ExplainSheet({
         >
           <X size={20} color={theme.colors.textPrimary} strokeWidth={1.75} />
         </Pressable>
-      </View>
+    </View>
 
       <ScrollView
         contentContainerStyle={{ padding: theme.spacing.lg, gap: theme.spacing.md }}
@@ -551,12 +593,13 @@ export function ExplainSheet({
           ]}
         >
           <AppText variant="caption" tone="highlight">
-            SOURCE QUOTE · {context.locatorType === 'pdf_page' ? `p. ${context.locatorValue}` : context.locatorValue}
+            {isVoiceQuestion ? 'VOICE QUESTION' : 'SOURCE QUOTE'} ·{' '}
+            {context.locatorType === 'pdf_page' ? `p. ${context.locatorValue}` : context.locatorValue}
           </AppText>
           <AppText variant="bodySmall" tone="secondary" numberOfLines={4}>
             “{context.selectedText}”
           </AppText>
-        </View>
+    </View>
 
         <View style={styles.controlsRow}>
           {(['en', 'ur'] as AiTargetLanguage[]).map((lang) => (
@@ -581,7 +624,7 @@ export function ExplainSheet({
               </AppText>
             </Pressable>
           ))}
-        </View>
+    </View>
 
         <View style={styles.controlsRow}>
           {DETAIL_OPTIONS.map((opt) => (
@@ -606,7 +649,7 @@ export function ExplainSheet({
               </AppText>
             </Pressable>
           ))}
-        </View>
+    </View>
 
         {loading ? (
           <View style={{ gap: theme.spacing.sm }}>
@@ -617,7 +660,7 @@ export function ExplainSheet({
             <SkeletonBlock height={16} />
             <SkeletonBlock height={16} width="88%" />
             <AppButton label="Cancel" variant="secondary" onPress={handleCancel} />
-          </View>
+    </View>
         ) : error ? (
           <View style={{ gap: theme.spacing.md }}>
             <View style={[styles.ruleBlock, { borderStartColor: theme.colors.danger }]}>
@@ -635,7 +678,7 @@ export function ExplainSheet({
               <AppText variant="bodySmall" tone="secondary">
                 {error.message}
               </AppText>
-            </View>
+    </View>
             <View style={styles.controlsRow}>
               <AppButton
                 label="Retry"
@@ -648,18 +691,33 @@ export function ExplainSheet({
                   onPress={handleSwitchProvider}
                 />
               ) : null}
-            </View>
-          </View>
+    </View>
+    </View>
         ) : result ? (
           <>
             {renderExplanationBody(result)}
 
+            <TtsControls
+              text={`${result.data.meaning_in_context} ${result.data.simple_explanation}`}
+              language={language}
+            />
+
             <View style={styles.controlsRow}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Save explanation privately"
-                disabled={saving}
-                onPress={() => void handleSavePrivately()}
+                accessibilityLabel="Save explanation to notes"
+                onPress={() =>
+                  setNotePickerTarget({
+                    title: context.chapterLabel
+                      ? `${context.bookTitle} · ${context.chapterLabel}`
+                      : `${context.bookTitle} · AI Note`,
+                    formattedAddition: formatExplanationForNote({
+                      context,
+                      result,
+                      isVoiceQuestion,
+                    }),
+                  })
+                }
                 style={[
                   styles.actionBtn,
                   {
@@ -668,9 +726,55 @@ export function ExplainSheet({
                   },
                 ]}
               >
-                <BookmarkPlus size={16} color={theme.colors.accent} strokeWidth={1.75} />
+                <FilePlus2 size={16} color={theme.colors.accent} strokeWidth={1.75} />
                 <AppText variant="caption" tone="accent">
-                  {saving ? 'Saving…' : 'Save privately'}
+                  Save to Notes
+                </AppText>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Share explanation to reading room"
+                onPress={() =>
+                  setShareRoomTarget({
+                    title: context.chapterLabel
+                      ? `${context.bookTitle} · ${context.chapterLabel}`
+                      : `${context.bookTitle} · AI Explanation`,
+                    body: formatExplanationForNote({
+                      context,
+                      result,
+                      isVoiceQuestion,
+                    }),
+                  })
+                }
+                style={[
+                  styles.actionBtn,
+                  {
+                    backgroundColor: theme.colors.surfaceSubtle,
+                    borderRadius: theme.radii.sm,
+                  },
+                ]}
+              >
+                <Share2 size={15} color={theme.colors.textPrimary} strokeWidth={1.75} />
+                <AppText variant="caption">Share with Room</AppText>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Save explanation privately"
+                disabled={saving}
+                onPress={() => void handleSavePrivately()}
+                style={[
+                  styles.actionBtn,
+                  {
+                    backgroundColor: theme.colors.surfaceSubtle,
+                    borderRadius: theme.radii.sm,
+                  },
+                ]}
+              >
+                <BookmarkPlus size={16} color={theme.colors.textPrimary} strokeWidth={1.75} />
+                <AppText variant="caption">
+                  {saving ? 'Saving…' : 'Save to Vault'}
                 </AppText>
               </Pressable>
 
@@ -708,7 +812,7 @@ export function ExplainSheet({
                   </AppText>
                 </Pressable>
               ) : null}
-            </View>
+    </View>
 
             {savedNotice ? (
               <AppText variant="caption" tone="accent">
@@ -730,7 +834,37 @@ export function ExplainSheet({
                   Q: {item.question}
                 </AppText>
                 {renderExplanationBody(item.result)}
-              </View>
+                <View style={styles.controlsRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Save follow-up answer to notes"
+                    onPress={() =>
+                      setNotePickerTarget({
+                        title: context.chapterLabel
+                          ? `${context.bookTitle} · ${context.chapterLabel}`
+                          : `${context.bookTitle} · AI Note`,
+                        formattedAddition: formatExplanationForNote({
+                          context: { ...context, selectedText: item.question },
+                          result: item.result,
+                          isVoiceQuestion: true,
+                        }),
+                      })
+                    }
+                    style={[
+                      styles.actionBtn,
+                      {
+                        backgroundColor: theme.colors.accentSubtle,
+                        borderRadius: theme.radii.sm,
+                      },
+                    ]}
+                  >
+                    <FilePlus2 size={15} color={theme.colors.accent} strokeWidth={1.75} />
+                    <AppText variant="caption" tone="accent">
+                      Save to Notes
+                    </AppText>
+                  </Pressable>
+    </View>
+    </View>
             ))}
 
             <View
@@ -763,6 +897,26 @@ export function ExplainSheet({
                 />
                 <Pressable
                   accessibilityRole="button"
+                  accessibilityLabel="Open voice input for follow-up question"
+                  onPress={() => setVoiceOpen((prev) => !prev)}
+                  style={[
+                    styles.sendBtn,
+                    {
+                      backgroundColor: voiceOpen
+                        ? theme.colors.accentSubtle
+                        : theme.colors.surfaceSubtle,
+                      borderRadius: theme.radii.md,
+                    },
+                  ]}
+                >
+                  <Mic
+                    size={18}
+                    color={voiceOpen ? theme.colors.accent : theme.colors.textPrimary}
+                    strokeWidth={1.75}
+                  />
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
                   accessibilityLabel="Send follow-up question"
                   disabled={followUpLoading || !followUpInput.trim()}
                   onPress={() => void handleSendFollowUp()}
@@ -777,21 +931,36 @@ export function ExplainSheet({
                 >
                   <Send size={18} color={theme.colors.onAccent} strokeWidth={1.75} />
                 </Pressable>
-              </View>
+    </View>
+              {voiceOpen ? (
+                <VoiceComposer
+                  bookId={context.bookId}
+                  bookTitle={context.bookTitle}
+                  chapterLabel={context.chapterLabel}
+                  locatorType={context.locatorType}
+                  locatorValue={context.locatorValue}
+                  onClose={() => setVoiceOpen(false)}
+                  onNotesChanged={onNotesChanged}
+                  onAskAi={(spokenQuestion) => {
+                    setFollowUpInput(spokenQuestion);
+                    setVoiceOpen(false);
+                  }}
+                />
+              ) : null}
               {followUpLoading ? (
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <AppText variant="caption" tone="muted" style={{ flex: 1 }}>
                     {phaseLabel(phase, activeProvider)}
                   </AppText>
                   <AppButton label="Cancel" variant="ghost" onPress={handleCancel} />
-                </View>
+    </View>
               ) : null}
               {followUpError ? (
                 <AppText variant="caption" tone="danger">
                   {followUpError}
                 </AppText>
               ) : null}
-            </View>
+    </View>
           </>
         ) : (
           <View style={{ gap: theme.spacing.sm }}>
@@ -802,9 +971,51 @@ export function ExplainSheet({
               label="Retry"
               onPress={() => void runExplain({ bypassCache: true })}
             />
-          </View>
+    </View>
         )}
       </ScrollView>
+
+      {notePickerTarget ? (
+        <SaveToNoteModal
+          visible
+          currentBookId={context.bookId}
+          currentBookTitle={context.bookTitle}
+          locatorType={context.locatorType}
+          locatorValue={context.locatorValue}
+          chapterLabel={context.chapterLabel}
+          defaultNewTitle={notePickerTarget.title}
+          formattedAddition={notePickerTarget.formattedAddition}
+          onClose={() => setNotePickerTarget(null)}
+          onSaved={(msg, updatedCurrentBook) => {
+            setSavedNotice(msg);
+            if (updatedCurrentBook) {
+              onNotesChanged?.();
+            }
+          }}
+        />
+      ) : null}
+
+      {shareRoomTarget ? (
+        <ShareToRoomModal
+          visible
+          itemType="ai_explanation"
+          title={shareRoomTarget.title}
+          body={shareRoomTarget.body}
+          bookTitle={context.bookTitle}
+          chapterLabel={context.chapterLabel}
+          locatorType={context.locatorType}
+          locatorValue={context.locatorValue}
+          language={language}
+          provenanceLabel={
+            result
+              ? `AI EXPLANATION · ${result.provider.toUpperCase()} (${result.model})`
+              : 'SHARED AI EXPLANATION'
+          }
+          aiWarnings={result?.data.uncertainty_note ?? null}
+          onClose={() => setShareRoomTarget(null)}
+          onShared={(msg) => setSavedNotice(msg)}
+        />
+      ) : null}
     </View>
   );
 }

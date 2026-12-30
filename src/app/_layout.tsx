@@ -8,7 +8,15 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { QueryClientProvider } from '@tanstack/react-query';
 
 import { AdaptiveNavigation } from '@/components/AdaptiveNavigation';
+import { AppErrorBoundary } from '@/components/AppErrorBoundary';
+import { UpdatePromptBanner } from '@/components/UpdatePromptBanner';
 import { perf } from '@/core/perf';
+import {
+  createHttpsCrashSink,
+  setAnalyticsOptIn,
+  setCrashReportSink,
+} from '@/core/telemetry';
+import { loadTelemetryOptIn } from '@/data/sqlite/repositories';
 import { queryClient } from '@/data/queryClient';
 import { resolveRouteKey, type PrimaryNavItem } from '@/navigation/routes';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
@@ -28,6 +36,13 @@ function AppShell(): React.JSX.Element {
 
   useEffect(() => {
     perf.markFirstRender();
+    const crashUrl = process.env.EXPO_PUBLIC_CRASH_REPORT_URL ?? '';
+    if (crashUrl.trim().startsWith('https://')) {
+      setCrashReportSink(createHttpsCrashSink(crashUrl.trim()));
+    }
+    void loadTelemetryOptIn()
+      .then((optedIn) => setAnalyticsOptIn(optedIn))
+      .catch(() => setAnalyticsOptIn(false));
     void hydratePrefs();
   }, [hydratePrefs]);
 
@@ -60,6 +75,10 @@ function AppShell(): React.JSX.Element {
         <AdaptiveNavigation activeKey={activeKey} onNavigate={handleNavigate} />
       ) : null}
       <View style={styles.content}>
+        <UpdatePromptBanner
+          suppressed={isReaderRoute}
+          onOpenSettings={() => router.replace('/settings')}
+        />
         <Slot />
       </View>
       {!isReaderRoute && layout.navigationMode === 'bottom-tabs' ? (
@@ -82,7 +101,9 @@ export default function RootLayout(): React.JSX.Element {
     <QueryClientProvider client={queryClient}>
       <SafeAreaProvider>
         <ThemeProvider fontsLoaded={fontsLoaded && !fontError}>
-          <AppShell />
+          <AppErrorBoundary>
+            <AppShell />
+          </AppErrorBoundary>
         </ThemeProvider>
       </SafeAreaProvider>
     </QueryClientProvider>

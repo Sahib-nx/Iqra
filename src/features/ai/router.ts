@@ -1,7 +1,12 @@
 import { logDebug } from '@/core/logger';
 import { perf } from '@/core/perf';
 import { aiKeyStore } from '@/services/aiKeyStore';
-import { generateWithGemini, type ProviderGenerateInput, type ProviderGenerateOutput } from './adapters/geminiAdapter';
+import {
+  generateWithGemini,
+  type InlineMediaPart,
+  type ProviderGenerateInput,
+  type ProviderGenerateOutput,
+} from './adapters/geminiAdapter';
 import { generateWithNvidia } from './adapters/nvidiaAdapter';
 import type { StreamPhase } from './adapters/sseTransport';
 import {
@@ -11,7 +16,11 @@ import {
   isCacheEntryFresh,
   type ExplanationCacheStore,
 } from './cache';
-import { getMaxOutputTokensForTask } from './modelRegistry';
+import {
+  getMaxOutputTokensForTask,
+  modelSupportsModality,
+  type AiModality,
+} from './modelRegistry';
 import { buildExplainPrompt, PROMPT_VERSION } from './promptBuilder';
 import { parseAndValidateExplanation } from './schemaValidator';
 import {
@@ -53,8 +62,39 @@ export interface ExplainRequest {
   preferredProvider?: AiProviderId;
   /** Skip reading cache when user explicitly asks to retry / regenerate */
   bypassCache?: boolean;
+  /** Enable progressive SSE streaming where supported (explanations & follow-ups) */
+  enableStreaming?: boolean;
   signal?: AbortSignal;
   onPhase?: (phase: StreamPhase, provider: AiProviderId) => void;
+  onStreamDelta?: (deltaText: string, totalChars: number, provider: AiProviderId) => void;
+}
+
+export interface AiTaskRequest {
+  requestId: string;
+  taskName: string;
+  modality: AiModality;
+  systemPrompt: string;
+  userPrompt: string;
+  inlineMedia?: InlineMediaPart;
+  maxOutputTokens: number;
+  timeoutMs?: number;
+  settings: AiUserSettings;
+  preferredProvider?: AiProviderId;
+  enableStreaming?: boolean;
+  signal?: AbortSignal;
+  onPhase?: (phase: StreamPhase, provider: AiProviderId) => void;
+  onStreamDelta?: (deltaText: string, totalChars: number, provider: AiProviderId) => void;
+}
+
+export interface AiTaskResult {
+  rawText: string;
+  provider: AiProviderId;
+  model: string;
+  usedFallback: boolean;
+  fallbackReason: string | null;
+  latencyMs: number;
+  timeToFirstTokenMs: number | null;
+  streamed: boolean;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -94,11 +134,16 @@ function backoffWithJitter(attempt: number): number {
 }
 
 function isRetryableTransientError(err: AiProviderError): boolean {
-  return err.kind === 'server_error' || err.kind === 'timeout';
+  return (
+    err.kind === 'server_error' ||
+    err.kind === 'timeout' ||
+    err.kind === 'network_error'
+  );
 }
 
 export interface AiRouter {
   explain(req: ExplainRequest): Promise<AiResponseResult>;
+  executeTask(req: AiTaskRequest): Promise<AiTaskResult>;
   isProviderCoolingDown(provider: AiProviderId): boolean;
   getCooldownRemainingMs(provider: AiProviderId): number;
   clearCooldowns(): void;
@@ -167,13 +212,18 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
     model: string;
     prompt: ReturnType<typeof buildExplainPrompt>;
     maxOutputTokens: number;
+    timeoutMs?: number;
+    inlineMedia?: InlineMediaPart;
+    enableStreaming?: boolean;
     signal?: AbortSignal;
     onPhase?: (phase: StreamPhase, provider: AiProviderId) => void;
+    onStreamDelta?: (deltaText: string, totalChars: number, provider: AiProviderId) => void;
     allowSingleRetry: boolean;
   }): Promise<ProviderGenerateOutput> {
     const callFn = params.provider === 'gemini' ? deps.callGemini : deps.callNvidia;
     const maxAttempts = params.allowSingleRetry ? 2 : 1;
     let lastError: AiProviderError | null = null;
+    let receivedStreamChunk = false;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       ensureNotStaleOrAborted(params.requestId, params.provider, params.signal);
@@ -183,9 +233,14 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           model: params.model,
           prompt: params.prompt,
           maxOutputTokens: params.maxOutputTokens,
-          timeoutMs: deps.timeoutMs!,
+          timeoutMs: params.timeoutMs ?? deps.timeoutMs!,
+          inlineMedia: params.inlineMedia,
+          enableStreaming: params.enableStreaming,
           signal: params.signal,
           onPhase: (phase) => {
+            if (phase === 'receiving') {
+              receivedStreamChunk = true;
+            }
             if (latestRequestId === params.requestId) {
               params.onPhase?.(phase, params.provider);
             }
@@ -193,6 +248,12 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           onFirstToken: (ttftMs) => {
             if (latestRequestId === params.requestId) {
               perf.recordDuration('ai_ttft', ttftMs, params.provider);
+            }
+          },
+          onStreamDelta: (delta, total) => {
+            receivedStreamChunk = true;
+            if (latestRequestId === params.requestId) {
+              params.onStreamDelta?.(delta, total, params.provider);
             }
           },
         });
@@ -213,7 +274,13 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
         }
 
         lastError = providerErr;
-        if (attempt === 0 && params.allowSingleRetry && isRetryableTransientError(providerErr)) {
+        // Never duplicate/retry automatically if streaming already started delivering tokens
+        if (
+          !receivedStreamChunk &&
+          attempt === 0 &&
+          params.allowSingleRetry &&
+          isRetryableTransientError(providerErr)
+        ) {
           await deps.sleep!(backoffWithJitter(attempt), params.signal);
           continue;
         }
@@ -251,6 +318,197 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
         return true;
       }
       return false;
+    },
+
+    async executeTask(req: AiTaskRequest): Promise<AiTaskResult> {
+      const startedAt = deps.now!();
+      latestRequestId = req.requestId;
+
+      const primary: AiProviderId = req.preferredProvider ?? 'gemini';
+      const secondary: AiProviderId = primary === 'gemini' ? 'nvidia' : 'gemini';
+
+      const modelFor = (p: AiProviderId): string =>
+        p === 'gemini' ? req.settings.geminiModel : req.settings.nvidiaModel;
+      const enabledFor = (p: AiProviderId): boolean =>
+        p === 'gemini' ? req.settings.geminiEnabled : req.settings.nvidiaEnabled;
+
+      const primaryCompatible = modelSupportsModality(modelFor(primary), req.modality, primary);
+      const secondaryCompatible = modelSupportsModality(
+        modelFor(secondary),
+        req.modality,
+        secondary
+      );
+
+      const primaryKey =
+        enabledFor(primary) && primaryCompatible ? await deps.getKey(primary) : null;
+      const secondaryKey =
+        enabledFor(secondary) && secondaryCompatible ? await deps.getKey(secondary) : null;
+
+      if (!primaryKey && !secondaryKey) {
+        if (!primaryCompatible && req.modality !== 'text') {
+          throw new AiProviderError({
+            kind: 'provider_unavailable',
+            provider: primary,
+            message: `No compatible ${req.modality} model is configured. Your input has been preserved — check Settings and retry.`,
+          });
+        }
+        throw new AiProviderError({
+          kind: 'no_key',
+          provider: primary,
+          message:
+            req.modality === 'audio'
+              ? 'Add your Gemini API key in Settings for voice transcription. NVIDIA fallback does not support Urdu audio.'
+              : 'No compatible AI API key is configured. Add your Gemini API key (and optional NVIDIA key) in Settings. Reading and notes continue offline.',
+        });
+      }
+
+      const prompt = {
+        promptVersion: req.taskName,
+        systemPrompt: req.systemPrompt,
+        userPrompt: req.userPrompt,
+      };
+
+      const runOn = async (
+        provider: AiProviderId,
+        apiKey: string,
+        allowSingleRetry: boolean,
+        usedFallback: boolean,
+        fallbackReason: string | null
+      ): Promise<AiTaskResult> => {
+        const out = await invokeProviderWithBoundedRetry({
+          requestId: req.requestId,
+          provider,
+          apiKey,
+          model: modelFor(provider),
+          prompt,
+          maxOutputTokens: req.maxOutputTokens,
+          timeoutMs: req.timeoutMs,
+          inlineMedia: req.inlineMedia,
+          enableStreaming: req.enableStreaming,
+          signal: req.signal,
+          onPhase: req.onPhase,
+          onStreamDelta: req.onStreamDelta,
+          allowSingleRetry,
+        });
+        const latencyMs = Math.max(0, deps.now!() - startedAt);
+        logDebug('AI', `${req.taskName} completed`, {
+          provider,
+          model: out.model,
+          modality: req.modality,
+          latencyMs,
+          usedFallback,
+        });
+        return {
+          rawText: out.rawText,
+          provider,
+          model: out.model,
+          usedFallback,
+          fallbackReason,
+          latencyMs,
+          timeToFirstTokenMs: out.timeToFirstTokenMs,
+          streamed: out.streamed,
+        };
+      };
+
+      if (!primaryKey || isCoolingDown(primary)) {
+        if (secondaryKey && !isCoolingDown(secondary)) {
+          const reason = !primaryKey
+            ? `${primary === 'gemini' ? 'Gemini' : 'NVIDIA'} unavailable for ${req.modality}`
+            : `${primary === 'gemini' ? 'Gemini' : 'NVIDIA'} quota paused`;
+          return runOn(secondary, secondaryKey, true, true, reason);
+        }
+        throw new AiProviderError({
+          kind: !primaryKey ? 'no_key' : 'quota_exhausted',
+          provider: primary,
+          message:
+            req.modality === 'audio'
+              ? 'Gemini quota is temporarily paused for audio transcription. Your recording/text is preserved — please wait and retry.'
+              : 'All compatible AI providers are temporarily unavailable or quota-limited. Your input is preserved — please retry shortly.',
+        });
+      }
+
+      try {
+        return await runOn(primary, primaryKey, true, false, null);
+      } catch (err: unknown) {
+        const primaryErr =
+          err instanceof AiProviderError
+            ? err
+            : new AiProviderError({
+                kind: 'network_error',
+                provider: primary,
+                message: 'Request failed.',
+              });
+
+        if (primaryErr.kind === 'cancelled' || primaryErr.kind === 'invalid_request') {
+          throw primaryErr;
+        }
+
+        if (primaryErr.kind === 'quota_exhausted') {
+          markCooldown(primary, primaryErr.retryAfterMs);
+        }
+
+        logDebug('AI', `${req.taskName} primary error`, {
+          provider: primary,
+          model: modelFor(primary),
+          modality: req.modality,
+          kind: primaryErr.kind,
+          statusCode: primaryErr.statusCode,
+        });
+
+        const canFallbackOnAuth =
+          primaryErr.kind !== 'invalid_key' || req.settings.allowFallbackOnInvalidKey;
+
+        const eligibleFallback =
+          canFallbackOnAuth &&
+          Boolean(secondaryKey) &&
+          !isCoolingDown(secondary) &&
+          (primaryErr.kind === 'quota_exhausted' ||
+            primaryErr.kind === 'server_error' ||
+            primaryErr.kind === 'timeout' ||
+            primaryErr.kind === 'network_error' ||
+            primaryErr.kind === 'malformed_output' ||
+            (primaryErr.kind === 'invalid_key' && req.settings.allowFallbackOnInvalidKey));
+
+        if (eligibleFallback && secondaryKey) {
+          const primaryLabel = primary === 'gemini' ? 'Gemini' : 'NVIDIA';
+          const secondaryLabel = secondary === 'gemini' ? 'Gemini' : 'NVIDIA';
+          try {
+            return await runOn(
+              secondary,
+              secondaryKey,
+              false,
+              true,
+              `${primaryLabel} ${primaryErr.kind.replace('_', ' ')} — switched to ${secondaryLabel}`
+            );
+          } catch (fbErr: unknown) {
+            if (fbErr instanceof AiProviderError && fbErr.kind === 'cancelled') {
+              throw fbErr;
+            }
+            const fbProviderErr =
+              fbErr instanceof AiProviderError
+                ? fbErr
+                : new AiProviderError({
+                    kind: 'provider_unavailable',
+                    provider: secondary,
+                    message: 'Fallback provider failed.',
+                  });
+            if (fbProviderErr.kind === 'quota_exhausted') {
+              markCooldown(secondary, fbProviderErr.retryAfterMs);
+            }
+            throw new AiProviderError({
+              kind: fbProviderErr.kind,
+              provider: secondary,
+              statusCode: fbProviderErr.statusCode,
+              message:
+                fbProviderErr.kind === 'malformed_output'
+                  ? `Both ${primaryLabel} and ${secondaryLabel} failed (fallback returned invalid output). Your input is preserved — tap Retry.`
+                  : `Both ${primaryLabel} and ${secondaryLabel} are unavailable (${fbProviderErr.kind.replace('_', ' ')}). Your input is preserved — tap Retry.`,
+            });
+          }
+        }
+
+        throw primaryErr;
+      }
     },
 
     async explain(req: ExplainRequest): Promise<AiResponseResult> {
@@ -336,8 +594,10 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           model,
           prompt,
           maxOutputTokens,
+          enableStreaming: req.enableStreaming,
           signal: req.signal,
           onPhase: req.onPhase,
+          onStreamDelta: req.onStreamDelta,
           allowSingleRetry,
         });
 
@@ -445,9 +705,11 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           canFallbackOnAuth &&
           Boolean(secondaryKey) &&
           !isCoolingDown(secondary) &&
+          modelSupportsModality(modelFor(secondary), 'text', secondary) &&
           (primaryErr.kind === 'quota_exhausted' ||
             primaryErr.kind === 'server_error' ||
             primaryErr.kind === 'timeout' ||
+            primaryErr.kind === 'network_error' ||
             primaryErr.kind === 'malformed_output' ||
             (primaryErr.kind === 'invalid_key' && req.settings.allowFallbackOnInvalidKey));
 

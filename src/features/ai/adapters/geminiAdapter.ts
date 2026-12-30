@@ -3,9 +3,15 @@ import type { BuiltPrompt } from '../promptBuilder';
 import { AiProviderError } from '../types';
 import {
   executeJsonRequest,
+  executeXhrRequest,
   mapHttpStatusToError,
   type StreamPhase,
 } from './sseTransport';
+
+export interface InlineMediaPart {
+  mimeType: string;
+  data: string;
+}
 
 export interface ProviderGenerateInput {
   apiKey: string;
@@ -13,9 +19,12 @@ export interface ProviderGenerateInput {
   prompt: BuiltPrompt;
   maxOutputTokens: number;
   timeoutMs: number;
+  inlineMedia?: InlineMediaPart;
+  enableStreaming?: boolean;
   signal?: AbortSignal;
   onPhase?: (phase: StreamPhase) => void;
   onFirstToken?: (ttftMs: number) => void;
+  onStreamDelta?: (deltaText: string, totalChars: number) => void;
 }
 
 export interface ProviderGenerateOutput {
@@ -55,9 +64,10 @@ export async function generateWithGemini(
   input.onPhase?.('connecting');
 
   const modelId = encodeURIComponent(input.model.trim());
-  // Use standard JSON generateContent for reliable, fast Android/Expo Go behavior
-  // (we never render raw partial JSON while loading anyway, and XHR SSE buffered/hung on Android).
-  const url = `${GEMINI_API_BASE}/${modelId}:generateContent`;
+  const useStreaming = Boolean(input.enableStreaming && !input.inlineMedia);
+  const url = useStreaming
+    ? `${GEMINI_API_BASE}/${modelId}:streamGenerateContent?alt=sse`
+    : `${GEMINI_API_BASE}/${modelId}:generateContent`;
 
   const isFlashLite = input.model.includes('flash-lite');
   const generationConfig: Record<string, unknown> = {
@@ -73,6 +83,16 @@ export async function generateWithGemini(
     generationConfig.temperature = 0.2;
   }
 
+  const userParts: Record<string, unknown>[] = [{ text: input.prompt.userPrompt }];
+  if (input.inlineMedia) {
+    userParts.push({
+      inline_data: {
+        mime_type: input.inlineMedia.mimeType,
+        data: input.inlineMedia.data,
+      },
+    });
+  }
+
   const body = JSON.stringify({
     system_instruction: {
       parts: [{ text: input.prompt.systemPrompt }],
@@ -80,24 +100,61 @@ export async function generateWithGemini(
     contents: [
       {
         role: 'user',
-        parts: [{ text: input.prompt.userPrompt }],
+        parts: userParts,
       },
     ],
     generationConfig,
   });
 
-  const res = await executeJsonRequest('gemini', {
-    url,
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': input.apiKey,
-      Accept: 'application/json',
-    },
-    body,
-    timeoutMs: input.timeoutMs,
-    signal: input.signal,
-  });
+  let accumulatedStreamText = '';
+  let lastFinishReason: string | undefined;
+  let firstTokenRecorded = false;
+
+  const res = useStreaming
+    ? await executeXhrRequest('gemini', {
+        url,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': input.apiKey,
+          Accept: 'text/event-stream, application/json',
+        },
+        body,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+        onSseDataLine: (line) => {
+          try {
+            const chunk = JSON.parse(line) as GeminiResponsePayload;
+            const delta = extractGeminiText(chunk);
+            if (chunk.candidates?.[0]?.finishReason) {
+              lastFinishReason = chunk.candidates[0].finishReason;
+            }
+            if (delta) {
+              accumulatedStreamText += delta;
+              if (!firstTokenRecorded) {
+                firstTokenRecorded = true;
+                input.onPhase?.('receiving');
+                input.onFirstToken?.(Math.max(0, Date.now() - startMs));
+              }
+              input.onStreamDelta?.(delta, accumulatedStreamText.length);
+            }
+          } catch {
+            // Ignore incomplete SSE frames until stream finalizes
+          }
+        },
+      })
+    : await executeJsonRequest('gemini', {
+        url,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': input.apiKey,
+          Accept: 'application/json',
+        },
+        body,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+      });
 
   if (res.status < 200 || res.status >= 300) {
     throw mapHttpStatusToError({
@@ -110,19 +167,21 @@ export async function generateWithGemini(
 
   input.onPhase?.('validating');
 
-  let payload: GeminiResponsePayload;
-  try {
-    payload = JSON.parse(res.rawText) as GeminiResponsePayload;
-  } catch {
-    throw new AiProviderError({
-      kind: 'malformed_output',
-      provider: 'gemini',
-      message: 'Gemini returned an unreadable response. Please retry.',
-    });
+  let finalText = accumulatedStreamText;
+  if (!res.streamed || !finalText.trim()) {
+    let payload: GeminiResponsePayload;
+    try {
+      payload = JSON.parse(res.rawText) as GeminiResponsePayload;
+    } catch {
+      throw new AiProviderError({
+        kind: 'malformed_output',
+        provider: 'gemini',
+        message: 'Gemini returned an unreadable response. Please retry.',
+      });
+    }
+    lastFinishReason = payload.candidates?.[0]?.finishReason ?? lastFinishReason;
+    finalText = extractGeminiText(payload);
   }
-
-  const lastFinishReason = payload.candidates?.[0]?.finishReason;
-  const finalText = extractGeminiText(payload);
 
   if (!finalText.trim()) {
     throw new AiProviderError({
@@ -145,13 +204,15 @@ export async function generateWithGemini(
   }
 
   const elapsedMs = Math.max(0, Date.now() - startMs);
-  input.onFirstToken?.(elapsedMs);
+  if (!firstTokenRecorded) {
+    input.onFirstToken?.(elapsedMs);
+  }
 
   return {
     rawText: finalText,
     model: input.model,
-    timeToFirstTokenMs: elapsedMs,
-    streamed: false,
+    timeToFirstTokenMs: firstTokenRecorded ? elapsedMs : elapsedMs,
+    streamed: res.streamed && accumulatedStreamText.length > 0,
   };
 }
 

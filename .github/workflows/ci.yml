@@ -21,16 +21,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js 22 LTS
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Validate GitHub Actions workflows
+        run: npm run workflows:validate
 
       - name: TypeScript check
         run: npm run typecheck
@@ -49,3 +52,23 @@ jobs:
 
       - name: Generate native runtime fingerprint
         run: npm run fingerprint:check
+
+  edge-functions:
+    name: Deno Edge Function Check & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Type-check delete-account Edge Function
+        run: deno check supabase/functions/delete-account/index.ts
+
+      - name: Run delete-account Edge Function tests
+        run: deno test --allow-net --allow-env supabase/functions/delete-account/index_test.ts
