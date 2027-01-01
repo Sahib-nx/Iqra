@@ -427,7 +427,11 @@ export async function stageCompatibleOtaSilently(): Promise<{
 
   const check = await Updates.checkForUpdateAsync();
   if (!check.isAvailable) {
-    return { status: 'no_update', message: 'No newer OTA bundle is available.' };
+    return {
+      status: 'no_update',
+      message:
+        'No newer JS update is available for this build yet. If you already installed the latest APK, you are up to date.',
+    };
   }
 
   await Updates.fetchUpdateAsync();
@@ -643,7 +647,7 @@ export async function verifyAndInstallApk(params: {
   if (!allowed) {
     return {
       status: 'permission_denied',
-      message: "Allow 'Install unknown apps' for Iqra in Android Settings to install this update.",
+      message: "Allow 'Install unknown apps' for اقرأ in Android Settings to install this update.",
     };
   }
 

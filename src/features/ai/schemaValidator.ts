@@ -180,7 +180,7 @@ export function validateExplainObject(
 
   if (downgradedCount > 0 && !uncertaintyNote) {
     uncertaintyNote =
-      'One or more cited references could not be independently verified by Iqra in Phase 2.';
+      'One or more cited references could not be independently verified by اقرأ.';
   }
 
   return {

@@ -114,7 +114,7 @@ class IqraInstallerModule : Module() {
         promise.resolve(
           mapOf(
             "status" to "permission_denied",
-            "message" to "Allow 'Install unknown apps' for Iqra in Android Settings to install updates."
+            "message" to "Allow 'Install unknown apps' for اقرأ in Android Settings to install updates."
           )
         )
         return@AsyncFunction

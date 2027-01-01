@@ -1,11 +1,17 @@
 import type { ExpoConfig, ConfigContext } from 'expo/config';
+import appVersion from './app-version.json';
 
 const APP_ENV = process.env.EXPO_PUBLIC_APP_ENV ?? 'development';
 const DISTRIBUTION_MODE = process.env.IQRA_DISTRIBUTION_MODE === 'play' ? 'play' : 'direct';
-const APP_VERSION = process.env.IQRA_APP_VERSION?.trim() || '0.1.0';
-const parsedVersionCode = Number.parseInt(process.env.IQRA_ANDROID_VERSION_CODE ?? '1', 10);
+const APP_VERSION = process.env.IQRA_APP_VERSION?.trim() || appVersion.version;
+const parsedVersionCode = Number.parseInt(
+  process.env.IQRA_ANDROID_VERSION_CODE ?? String(appVersion.versionCode),
+  10
+);
 const ANDROID_VERSION_CODE =
-  Number.isInteger(parsedVersionCode) && parsedVersionCode >= 1 ? parsedVersionCode : 1;
+  Number.isInteger(parsedVersionCode) && parsedVersionCode >= 1
+    ? parsedVersionCode
+    : appVersion.versionCode;
 const EAS_PROJECT_ID = process.env.EXPO_PUBLIC_EAS_PROJECT_ID?.trim() || '';
 const UPDATES_ENABLED = EAS_PROJECT_ID.length > 0;
 const UPDATE_CHANNEL =
@@ -13,7 +19,7 @@ const UPDATE_CHANNEL =
 
 export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
-  name: APP_ENV === 'production' ? 'Iqra' : APP_ENV === 'preview' ? 'Iqra Preview' : 'Iqra Dev',
+  name: APP_ENV === 'production' ? 'اقرأ' : APP_ENV === 'preview' ? 'اقرأ Preview' : 'اقرأ Dev',
   slug: 'iqra',
   version: APP_VERSION,
   // Allow portrait and landscape for first-class phone and tablet layouts.
@@ -76,7 +82,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       'expo-audio',
       {
         microphonePermission:
-          'Allow Iqra to record voice questions for reading-companion transcription.',
+          'Allow اقرأ to record voice questions for reading-companion transcription.',
         enableBackgroundRecording: false,
       },
     ],
@@ -84,9 +90,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       'expo-image-picker',
       {
         photosPermission:
-          'Allow Iqra to select a book-page photo for optional OCR text extraction.',
+          'Allow اقرأ to select a book-page photo for optional OCR text extraction.',
         cameraPermission:
-          'Allow Iqra to capture a printed book page for optional OCR text extraction.',
+          'Allow اقرأ to capture a printed book page for optional OCR text extraction.',
         microphonePermission: false,
       },
     ],

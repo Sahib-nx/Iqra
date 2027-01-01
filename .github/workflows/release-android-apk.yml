@@ -238,7 +238,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run remote EAS Android build
+      - name: Stamp app-version.json and run remote EAS Android build
         id: eas
         env:
           IQRA_DISTRIBUTION_MODE: ${{ needs.preflight.outputs.distribution_mode }}
@@ -252,6 +252,8 @@ jobs:
           EXPO_PUBLIC_UPDATE_MANIFEST_URL: ${{ needs.preflight.outputs.channel == 'production' && format('https://github.com/{0}/releases/latest/download/update-manifest.json', github.repository) || vars.EXPO_PUBLIC_PREVIEW_MANIFEST_URL }}
           BUILD_PROFILE: ${{ inputs.profile }}
         run: |
+          node -e "const fs = require('node:fs'); fs.writeFileSync('app-version.json', JSON.stringify({ version: process.env.IQRA_APP_VERSION, versionCode: Number(process.env.IQRA_ANDROID_VERSION_CODE) }, null, 2) + '\n');"
+          cat app-version.json
           eas build \
             --platform android \
             --profile "$BUILD_PROFILE" \
@@ -287,6 +289,23 @@ jobs:
         run: |
           mkdir -p dist
           curl --fail --location --proto '=https' --output "dist/$APK_FILENAME" "$ARTIFACT_URL"
+          python3 -c '
+          import json, os, sys, zipfile
+          apk = os.path.join("dist", os.environ["APK_FILENAME"])
+          exp_ver = os.environ["VERSION_NAME"]
+          exp_code = int(os.environ["VERSION_CODE"])
+          exp_fp = os.environ["RUNTIME_FP"]
+          with zipfile.ZipFile(apk) as z:
+              cfg = json.loads(z.read("assets/app.config").decode("utf-8"))
+              actual_ver = cfg.get("version")
+              actual_code = (cfg.get("android") or {}).get("versionCode")
+              actual_fp = z.read("assets/fingerprint").decode("utf-8").strip() if "assets/fingerprint" in z.namelist() else ""
+          print(f"Embedded APK metadata: version={actual_ver} versionCode={actual_code} fingerprint={actual_fp}")
+          if actual_ver != exp_ver or actual_code != exp_code:
+              sys.exit(f"Embedded APK version mismatch! expected {exp_ver} (code {exp_code}), got {actual_ver} (code {actual_code})")
+          if actual_fp and exp_fp and actual_fp != exp_fp:
+              sys.exit(f"Embedded APK fingerprint mismatch! expected {exp_fp}, got {actual_fp}")
+          '
           NORMALIZED_SIGNER=""
           if [ -n "$EXPECTED_SIGNER" ]; then
             NORMALIZED_SIGNER=$(echo "$EXPECTED_SIGNER" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')

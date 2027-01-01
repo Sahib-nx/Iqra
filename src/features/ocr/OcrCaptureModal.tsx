@@ -295,7 +295,7 @@ export function OcrCaptureModal({
         </AppText>
         <AppText variant="caption" tone="secondary">
           Only the single page image you choose is sent directly to Gemini using your own API key.
-          Raw photos are never stored in Iqra or Supabase and temporary copies are deleted after
+          Raw photos are never stored in اقرأ or Supabase and temporary copies are deleted after
           processing or cancellation.
         </AppText>
       </View>

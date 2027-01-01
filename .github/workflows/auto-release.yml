@@ -94,6 +94,26 @@ jobs:
           export COMMIT_NOTES
           node scripts/plan-release.mjs
 
+      - name: Write summary when native APK build is skipped for caution
+        if: steps.plan.outputs.mode == 'native_apk_blocked'
+        env:
+          REASON: ${{ steps.plan.outputs.reason }}
+          PREV_CODE: ${{ steps.plan.outputs.previous_version_code }}
+          NEXT_VER: ${{ steps.plan.outputs.version_name }}
+          NEXT_CODE: ${{ steps.plan.outputs.version_code }}
+          FP: ${{ steps.plan.outputs.runtime_fingerprint }}
+        run: |
+          echo "::warning::$REASON"
+          {
+            echo "## Native APK Build Skipped (Caution Guard)"
+            echo "- **Reason:** $REASON"
+            echo "- **Current Live Version Code:** \`$PREV_CODE\`"
+            echo "- **Would Build:** \`v$NEXT_VER\` (code \`$NEXT_CODE\`)"
+            echo "- **Runtime Fingerprint:** \`$FP\`"
+            echo "- **How to build when ready:** Push a commit whose message includes \`[build-apk]\`, or dispatch \`release-android-apk.yml\`."
+            echo "- **No EAS Android build quota was used and no incompatible OTA update was published.**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Guard against overwriting an existing release tag
         if: steps.plan.outputs.mode == 'native_apk'
         env:
@@ -251,7 +271,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build signed Android APK remotely on EAS
+      - name: Stamp app-version.json and build signed Android APK remotely on EAS
         id: eas
         env:
           IQRA_DISTRIBUTION_MODE: direct
@@ -264,6 +284,10 @@ jobs:
           EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ vars.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
           EXPO_PUBLIC_UPDATE_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
         run: |
+          # Write version & versionCode into app-version.json because EAS remote workers
+          # do not inherit arbitrary GitHub runner shell env vars.
+          node -e "const fs = require('node:fs'); fs.writeFileSync('app-version.json', JSON.stringify({ version: process.env.IQRA_APP_VERSION, versionCode: Number(process.env.IQRA_ANDROID_VERSION_CODE) }, null, 2) + '\n');"
+          cat app-version.json
           eas build \
             --platform android \
             --profile production \
@@ -296,6 +320,23 @@ jobs:
         run: |
           mkdir -p dist
           curl --fail --location --proto '=https' --output "dist/$APK_FILENAME" "$ARTIFACT_URL"
+          python3 -c '
+          import json, os, sys, zipfile
+          apk = os.path.join("dist", os.environ["APK_FILENAME"])
+          exp_ver = os.environ["VERSION_NAME"]
+          exp_code = int(os.environ["VERSION_CODE"])
+          exp_fp = os.environ["RUNTIME_FP"]
+          with zipfile.ZipFile(apk) as z:
+              cfg = json.loads(z.read("assets/app.config").decode("utf-8"))
+              actual_ver = cfg.get("version")
+              actual_code = (cfg.get("android") or {}).get("versionCode")
+              actual_fp = z.read("assets/fingerprint").decode("utf-8").strip() if "assets/fingerprint" in z.namelist() else ""
+          print(f"Embedded APK metadata: version={actual_ver} versionCode={actual_code} fingerprint={actual_fp}")
+          if actual_ver != exp_ver or actual_code != exp_code:
+              sys.exit(f"Embedded APK version mismatch! expected {exp_ver} (code {exp_code}), got {actual_ver} (code {actual_code})")
+          if actual_fp and exp_fp and actual_fp != exp_fp:
+              sys.exit(f"Embedded APK fingerprint mismatch! expected {exp_fp}, got {actual_fp}")
+          '
           NORMALIZED_SIGNER=""
           if [ -n "$EXPECTED_SIGNER" ]; then
             NORMALIZED_SIGNER=$(echo "$EXPECTED_SIGNER" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
@@ -343,7 +384,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.verify.outputs.apk_tag }}
-          name: Iqra v${{ needs.verify.outputs.version_name }} (code ${{ needs.verify.outputs.version_code }}) [production]
+          name: اقرأ v${{ needs.verify.outputs.version_name }} (code ${{ needs.verify.outputs.version_code }}) [production]
           body: ${{ needs.verify.outputs.release_notes }}
           prerelease: false
           make_latest: 'true'

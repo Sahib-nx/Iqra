@@ -56,6 +56,10 @@ export function computeReleasePlan(params) {
   const packageVersion = String(params.packageVersion ?? '0.1.0').trim();
   const previousManifest = params.previousManifest ?? null;
   const commitNotes = sanitizeReleaseNotes(params.commitNotes);
+  const allowNativeBuild =
+    typeof params.allowNativeBuild === 'boolean'
+      ? params.allowNativeBuild
+      : /\[build-apk\]/i.test(String(params.commitNotes ?? ''));
 
   if (!currentFingerprint) {
     throw new Error('currentFingerprint is required to compute release plan.');
@@ -111,16 +115,33 @@ export function computeReleasePlan(params) {
     };
   }
 
-  // Native change detected -> auto-increment versionCode and bump semver safely
+  // Native change detected -> auto-increment versionCode and bump semver safely,
+  // but require explicit `[build-apk]` opt-in in the commit message so pushes never
+  // burn scarce monthly EAS Android builds accidentally.
   const nextVersionCode = prevCode + 1;
   const nextVersionName =
     compareSemver(packageVersion, prevVersion) > 0
       ? packageVersion
       : bumpMinorVersion(prevVersion);
 
+  if (!allowNativeBuild) {
+    return {
+      mode: 'native_apk_blocked',
+      reason: `Native runtime fingerprint changed (${prevFp.slice(0, 12)} -> ${currentFingerprint.slice(0, 12)}). Skipped automatic APK build for safety — add [build-apk] to your commit message when you actually want to build v${nextVersionName} (code ${nextVersionCode}).`,
+      versionName: nextVersionName,
+      versionCode: nextVersionCode,
+      runtimeFingerprint: currentFingerprint,
+      apkTag: `v${nextVersionName}-code${nextVersionCode}`,
+      apkFilename: `iqra-${nextVersionName}-code${nextVersionCode}.apk`,
+      releaseNotes: commitNotes,
+      previousVersionCode: prevCode,
+      previousFingerprint: prevFp,
+    };
+  }
+
   return {
     mode: 'native_apk',
-    reason: `Native runtime fingerprint changed (${prevFp.slice(0, 12)} -> ${currentFingerprint.slice(0, 12)}) — building signed APK.`,
+    reason: `Native runtime fingerprint changed (${prevFp.slice(0, 12)} -> ${currentFingerprint.slice(0, 12)}) and [build-apk] approved — building signed APK.`,
     versionName: nextVersionName,
     versionCode: nextVersionCode,
     runtimeFingerprint: currentFingerprint,

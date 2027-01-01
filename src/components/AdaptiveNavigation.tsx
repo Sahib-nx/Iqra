@@ -87,18 +87,8 @@ export function AdaptiveNavigation({
         >
           <IqraWordmark
             variant="compact"
-            size={layout.showRailLabelsExpanded ? 30 : 34}
+            size={layout.showRailLabelsExpanded ? 32 : 34}
           />
-          {layout.showRailLabelsExpanded ? (
-            <AppText
-              variant="title"
-              fontRole="editorial"
-              tone="accent"
-              style={{ letterSpacing: 0.6 }}
-            >
-              IQRA
-            </AppText>
-          ) : null}
         </View>
 
         {PRIMARY_NAV_ITEMS.map((item) => {

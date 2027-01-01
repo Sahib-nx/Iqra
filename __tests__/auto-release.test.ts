@@ -76,7 +76,7 @@ describe('Automatic Release Planner (scripts/plan-release.mjs)', () => {
     expect(plan.apkTag).toBeNull();
   });
 
-  it('chooses native_apk and auto-bumps versionCode and minor semver when fingerprint changes', () => {
+  it('blocks automatic APK build for caution when fingerprint changes without [build-apk]', () => {
     const plan = runPlannerWithManifest({
       status: 200,
       manifest: {
@@ -87,6 +87,23 @@ describe('Automatic Release Planner (scripts/plan-release.mjs)', () => {
       },
       currentFingerprint: '9999999999999999999999999999999999999999',
       commitNotes: 'feat(brand): update adaptive icon and splash config',
+    });
+    expect(plan.mode).toBe('native_apk_blocked');
+    expect(plan.versionName).toBe('0.2.0');
+    expect(plan.versionCode).toBe(2);
+  });
+
+  it('chooses native_apk and auto-bumps versionCode and minor semver when fingerprint changes with [build-apk]', () => {
+    const plan = runPlannerWithManifest({
+      status: 200,
+      manifest: {
+        versionName: '0.1.0',
+        versionCode: 1,
+        runtimeVersion: '2b882122f9776f5145a210602beeeb7cdac143af',
+        channel: 'production',
+      },
+      currentFingerprint: '9999999999999999999999999999999999999999',
+      commitNotes: 'feat(brand): update adaptive icon and splash config [build-apk]',
     });
     expect(plan.mode).toBe('native_apk');
     expect(plan.versionName).toBe('0.2.0');

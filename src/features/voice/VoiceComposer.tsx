@@ -705,7 +705,7 @@ export function VoiceComposer({
         <SaveToNoteModal
           visible
           currentBookId={bookId}
-          currentBookTitle={bookTitle ?? 'Iqra Reading'}
+          currentBookTitle={bookTitle ?? 'اقرأ Reading'}
           locatorType={locatorType}
           locatorValue={locatorValue}
           chapterLabel={chapterLabel}

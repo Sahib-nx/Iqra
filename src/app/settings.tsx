@@ -368,7 +368,7 @@ export default function SettingsScreen(): React.JSX.Element {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2 }}>
             <IqraBookLineIcon size={18} color={theme.brand.burnishedGold} />
             <AppText variant="label" tone="accent" style={{ letterSpacing: 1 }}>
-              اقرأ • IQRA
+              اقرأ
             </AppText>
           </View>
           <AppText variant="bodySmall" tone="secondary" align="center">
@@ -387,7 +387,7 @@ export default function SettingsScreen(): React.JSX.Element {
             }}
           >
             <AppText variant="caption" tone="muted" align="center">
-              Iqra is a reading and learning companion, not a substitute for qualified Islamic
+              اقرأ is a reading and learning companion, not a substitute for qualified Islamic
               scholarship. For personal or consequential religious rulings, please consult a
               qualified scholar.
             </AppText>

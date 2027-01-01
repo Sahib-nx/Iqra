@@ -40,7 +40,7 @@ export function IqraWordmark({
   size,
   color,
   style,
-  accessibilityLabel = 'اقرأ — Iqra',
+  accessibilityLabel = 'اقرأ',
 }: IqraWordmarkProps): React.JSX.Element {
   const { resolvedScheme } = useTheme();
   const effectiveMode = mode === 'auto' ? resolvedScheme : mode;

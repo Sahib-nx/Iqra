@@ -461,7 +461,7 @@ export default function HistoryExplorerScreen(): React.JSX.Element {
       >
         <View style={[styles.ruleBlock, { borderStartColor: theme.colors.highlight }]}>
           <AppText variant="caption" tone="secondary">
-            Iqra includes only high-level chronological anchors with explicit uncertainty notes — no
+            اقرأ includes only high-level chronological anchors with explicit uncertainty notes — no
             fabricated citations or AI-generated dates. Always verify details against your primary
             Seerah books.
           </AppText>

@@ -14,7 +14,7 @@ export interface IqraSplashOverlayProps {
  * - Warm Parchment (#F7F4EE) in light mode / Deep Night Emerald (#0B221A) in dark mode
  * - Centered emerald-and-gold arch emblem with open book & اقرأ calligraphy
  * - Minimalist open-book line icon
- * - Lockup: اقرأ • IQRA + subtitle
+ * - Lockup: اقرأ + subtitle
  * - Subtle journey footer line
  */
 export function IqraSplashOverlay({
@@ -30,7 +30,7 @@ export function IqraSplashOverlay({
   const mutedText = isDark ? '#98B2A8' : '#525F59';
 
   return (
-    <View style={[styles.container, { backgroundColor: bg }]} accessibilityLabel="Loading Iqra">
+    <View style={[styles.container, { backgroundColor: bg }]} accessibilityLabel="Loading اقرأ">
       <View style={styles.center}>
         <Image
           source={require('../../../assets/images/splash-icon.png')}
@@ -54,18 +54,6 @@ export function IqraSplashOverlay({
             ]}
           >
             اقرأ
-          </Text>
-          <Text style={[styles.lockupDot, { color: brandColors.burnishedGold }]}>•</Text>
-          <Text
-            style={[
-              styles.lockupLatin,
-              {
-                color: primaryText,
-                fontFamily: fontsLoaded ? 'Literata_600SemiBold' : undefined,
-              },
-            ]}
-          >
-            IQRA
           </Text>
         </View>
 
@@ -135,15 +123,6 @@ const styles = StyleSheet.create({
     fontSize: 28,
     lineHeight: 40,
     writingDirection: 'rtl',
-  },
-  lockupDot: {
-    fontSize: 18,
-    lineHeight: 24,
-  },
-  lockupLatin: {
-    fontSize: 22,
-    lineHeight: 30,
-    letterSpacing: 1.4,
   },
   subtitle: {
     marginTop: 6,

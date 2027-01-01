@@ -52,7 +52,7 @@ export default function HomeScreen(): React.JSX.Element {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.sm }}>
             <IqraWordmark variant="compact" size={26} />
             <AppText variant="caption" tone="accent">
-              • IQRA · {supabaseStatus.configured ? 'CONNECTED' : 'LOCAL GUEST MODE'}
+              · {supabaseStatus.configured ? 'CONNECTED' : 'LOCAL GUEST MODE'}
             </AppText>
           </View>
           <AppText variant="caption" tone="offline">
