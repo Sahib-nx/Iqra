@@ -77,3 +77,69 @@ export async function installApkViaPackageInstaller(
   }
   return nativeModule.installApkWithSession(fileUri);
 }
+
+export interface NativePdfSession {
+  sessionId: string;
+  pageCount: number;
+}
+
+export interface NativePdfPageResult {
+  imageUri: string;
+  width: number;
+  height: number;
+  pageIndex: number;
+  pageCount: number;
+}
+
+interface NativeIqraPdfRenderer {
+  openPdf(fileUri: string): Promise<NativePdfSession>;
+  renderPage(
+    sessionId: string,
+    pageIndex: number,
+    targetWidthPx: number
+  ): Promise<NativePdfPageResult>;
+  renderPageBase64(
+    sessionId: string,
+    pageIndex: number,
+    targetWidthPx: number
+  ): Promise<string>;
+  closePdf(sessionId: string | null): Promise<boolean>;
+}
+
+const nativePdfModule = requireOptionalNativeModule<NativeIqraPdfRenderer>('IqraPdfRenderer');
+
+export function isNativePdfRendererAvailable(): boolean {
+  return nativePdfModule !== null;
+}
+
+export async function openNativePdf(fileUri: string): Promise<NativePdfSession | null> {
+  if (!nativePdfModule) return null;
+  return nativePdfModule.openPdf(fileUri);
+}
+
+export async function renderNativePdfPage(
+  sessionId: string,
+  pageIndex: number,
+  targetWidthPx: number
+): Promise<NativePdfPageResult | null> {
+  if (!nativePdfModule) return null;
+  return nativePdfModule.renderPage(sessionId, pageIndex, Math.round(targetWidthPx));
+}
+
+export async function renderNativePdfPageBase64(
+  sessionId: string,
+  pageIndex: number,
+  targetWidthPx: number
+): Promise<string | null> {
+  if (!nativePdfModule) return null;
+  return nativePdfModule.renderPageBase64(sessionId, pageIndex, Math.round(targetWidthPx));
+}
+
+export async function closeNativePdf(sessionId: string | null | undefined): Promise<void> {
+  if (!nativePdfModule) return;
+  try {
+    await nativePdfModule.closePdf(sessionId ?? null);
+  } catch {
+    // Best-effort cleanup
+  }
+}

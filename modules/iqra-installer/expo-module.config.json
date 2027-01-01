@@ -1,6 +1,9 @@
 {
   "platforms": ["android"],
   "android": {
-    "modules": ["com.iqra.installer.IqraInstallerModule"]
+    "modules": [
+      "com.iqra.installer.IqraInstallerModule",
+      "com.iqra.installer.IqraPdfRendererModule"
+    ]
   }
 }

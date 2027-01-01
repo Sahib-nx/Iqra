@@ -156,7 +156,39 @@ describe('Android PDF & EPUB import pipeline regression tests', () => {
     expect(depsMissing.deleteQuietly).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects oversized files (>100 MB) before even copying', async () => {
+  it('allows large PDF and EPUB files up to 1000 MB (e.g. 570 MB)', async () => {
+    const pdfDeps = createMockDeps({
+      statDest: () => ({ exists: true, size: 570 * 1024 * 1024 }),
+    });
+    const pdfRes = await importBookAsset(
+      {
+        uri: 'content://downloads/sealed-nectar',
+        name: 'the-sealed-nectar.pdf',
+        mimeType: 'application/pdf',
+        size: 570 * 1024 * 1024,
+      },
+      pdfDeps
+    );
+    expect(pdfRes.format).toBe('pdf');
+    expect(pdfRes.sizeBytes).toBe(570 * 1024 * 1024);
+
+    const epubDeps = createMockDeps({
+      statDest: () => ({ exists: true, size: 570 * 1024 * 1024 }),
+    });
+    const epubRes = await importBookAsset(
+      {
+        uri: 'content://downloads/large-epub',
+        name: 'illustrated-seerah.epub',
+        mimeType: 'application/epub+zip',
+        size: 570 * 1024 * 1024,
+      },
+      epubDeps
+    );
+    expect(epubRes.format).toBe('epub');
+    expect(epubRes.sizeBytes).toBe(570 * 1024 * 1024);
+  });
+
+  it('rejects oversized files (>1000 MB) before even copying', async () => {
     const deps = createMockDeps();
     await expect(
       importBookAsset(
@@ -164,11 +196,11 @@ describe('Android PDF & EPUB import pipeline regression tests', () => {
           uri: 'content://downloads/huge',
           name: 'huge.pdf',
           mimeType: 'application/pdf',
-          size: 120 * 1024 * 1024,
+          size: 1050 * 1024 * 1024,
         },
         deps
       )
-    ).rejects.toThrow(/100 MB/);
+    ).rejects.toThrow(/1000 MB/);
     expect(deps.copyPrimary).not.toHaveBeenCalled();
   });
 });

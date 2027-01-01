@@ -7,7 +7,7 @@ import { logDebug } from '@/core/logger';
 import type { BookFormat } from '@/domain/models';
 
 const BOOKS_DIR_NAME = 'iqra-books';
-const MAX_IMPORT_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB safety ceiling
+export const MAX_IMPORT_SIZE_BYTES = 1000 * 1024 * 1024; // 1000 MB (~1 GB) limit for PDF and EPUB
 const CHECKSUM_SIZE_LIMIT_BYTES = 10 * 1024 * 1024; // 10 MB to keep import fast
 
 export type BookImportErrorStage = 'picker' | 'format' | 'copy' | 'validation' | 'storage';
@@ -208,7 +208,7 @@ export async function importBookAsset(
       stage: 'validation',
       uriScheme,
       format,
-      message: `File is ${formatFileSize(asset.size)}, exceeding the 100 MB local import limit.`,
+      message: `File is ${formatFileSize(asset.size)}, exceeding the 1000 MB local import limit.`,
     });
   }
 
@@ -303,7 +303,7 @@ export async function importBookAsset(
       stage: 'validation',
       uriScheme,
       format,
-      message: `File is ${formatFileSize(sizeBytes)}, exceeding the 100 MB local import limit.`,
+      message: `File is ${formatFileSize(sizeBytes)}, exceeding the 1000 MB local import limit.`,
     });
   }
 

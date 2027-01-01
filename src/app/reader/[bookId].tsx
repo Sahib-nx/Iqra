@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Image,
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -72,6 +74,13 @@ import type { AiSourceContext } from '@/features/ai/types';
 import { VoiceComposer } from '@/features/voice/VoiceComposer';
 import { OcrCaptureModal } from '@/features/ocr/OcrCaptureModal';
 import { logDebug } from '@/core/logger';
+import {
+  closeNativePdf,
+  isNativePdfRendererAvailable,
+  openNativePdf,
+  renderNativePdfPage,
+  renderNativePdfPageBase64,
+} from '../../../modules/iqra-installer/src';
 import { perf } from '@/core/perf';
 import { formatFileSize, readLocalBookBase64 } from '@/services/bookStorage';
 import { loadEpubFontFaceCss, loadOfflinePdfJsScript } from '@/services/offlineAssets';
@@ -94,6 +103,7 @@ export default function ReaderScreen(): React.JSX.Element {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { theme, layout } = useTheme();
+  const { width: windowWidth } = useWindowDimensions();
 
   const paperTheme = usePreferencesStore((s) => s.paperTheme);
   const urduScript = usePreferencesStore((s) => s.urduScript);
@@ -128,6 +138,17 @@ export default function ReaderScreen(): React.JSX.Element {
   const [pdfBase64, setPdfBase64] = useState<string | null>(null);
   const [pdfEngineScript, setPdfEngineScript] = useState<string | null>(null);
   const [pdfShellReady, setPdfShellReady] = useState(false);
+  const [pdfMode, setPdfMode] = useState<'webview' | 'native'>('webview');
+  const nativePdfSessionRef = useRef<string | null>(null);
+  const nativePdfRenderSeqRef = useRef(0);
+  const [nativePdfSessionId, setNativePdfSessionId] = useState<string | null>(null);
+  const [nativePdfPageImage, setNativePdfPageImage] = useState<{
+    uri: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [nativePdfRendering, setNativePdfRendering] = useState(false);
+  const [nativePdfOcrBusy, setNativePdfOcrBusy] = useState(false);
 
   // Physical state & reading history
   const [physicalPageInput, setPhysicalPageInput] = useState('1');
@@ -193,28 +214,58 @@ export default function ReaderScreen(): React.JSX.Element {
           throw new Error('Local PDF file reference is missing.');
         }
         const sizeBytes = loadedBook.sizeBytes ?? 0;
-        if (sizeBytes > PDF_WEBVIEW_HARD_LIMIT_BYTES) {
-          throw new Error(
-            `This PDF is ${formatFileSize(sizeBytes)}, exceeding the safe 40 MB WebView memory limit. A native Development Build PDF engine is required for very large PDFs.`
-          );
-        }
-        if (sizeBytes > PDF_LARGE_FILE_WARN_BYTES) {
-          setWarningNote(
-            `Large PDF (${formatFileSize(sizeBytes)}) — loading offline may take a few seconds.`
-          );
-        }
         const initialPage = loadedBook.progress
           ? Math.max(1, Number.parseInt(loadedBook.progress.locatorValue, 10) || 1)
           : 1;
         setPdfPage(initialPage);
-        const [engineJs, b64] = await Promise.all([
-          loadOfflinePdfJsScript(),
-          readLocalBookBase64(loadedBook.localUri),
-        ]);
-        setPdfEngineScript(engineJs);
-        setPdfBase64(b64);
-        const evt = perf.markNavigationInteractive('reader_open');
-        logDebug('Perf', 'PDF assets ready (dev-mode)', { durationMs: evt.durationMs, isDevelopmentBuild: evt.isDevelopmentBuild });
+
+        if (sizeBytes > PDF_WEBVIEW_HARD_LIMIT_BYTES) {
+          if (!isNativePdfRendererAvailable()) {
+            throw new Error(
+              `This PDF is ${formatFileSize(sizeBytes)}, exceeding the 40 MB WebView limit. Install the latest اقرأ Android APK to open large PDFs (up to 1000 MB) with native page streaming.`
+            );
+          }
+          const session = await openNativePdf(loadedBook.localUri);
+          if (!session || session.pageCount <= 0) {
+            throw new Error('Could not open this large PDF with the native Android PDF renderer.');
+          }
+          nativePdfSessionRef.current = session.sessionId;
+          setNativePdfSessionId(session.sessionId);
+          setNativePdfPageImage(null);
+          setPdfMode('native');
+          setPdfNumPages(session.pageCount);
+          setPdfPage(Math.min(initialPage, session.pageCount));
+          setPdfHasTextLayer(false);
+          setWarningNote(
+            `Large PDF (${formatFileSize(sizeBytes)}) — opened with native page streaming. Use OCR Page to extract or explain text.`
+          );
+          const evt = perf.markNavigationInteractive('reader_open');
+          logDebug('Perf', 'Large PDF opened natively', {
+            durationMs: evt.durationMs,
+            pageCount: session.pageCount,
+            sizeBytes,
+          });
+        } else {
+          setPdfMode('webview');
+          setNativePdfSessionId(null);
+          setNativePdfPageImage(null);
+          if (sizeBytes > PDF_LARGE_FILE_WARN_BYTES) {
+            setWarningNote(
+              `Large PDF (${formatFileSize(sizeBytes)}) — loading offline may take a few seconds.`
+            );
+          }
+          const [engineJs, b64] = await Promise.all([
+            loadOfflinePdfJsScript(),
+            readLocalBookBase64(loadedBook.localUri),
+          ]);
+          setPdfEngineScript(engineJs);
+          setPdfBase64(b64);
+          const evt = perf.markNavigationInteractive('reader_open');
+          logDebug('Perf', 'PDF assets ready (dev-mode)', {
+            durationMs: evt.durationMs,
+            isDevelopmentBuild: evt.isDevelopmentBuild,
+          });
+        }
       } else if (loadedBook.format === 'epub') {
         if (!loadedBook.localUri) {
           throw new Error('Local EPUB file reference is missing.');
@@ -266,15 +317,63 @@ export default function ReaderScreen(): React.JSX.Element {
     };
   }, [loadBook]);
 
-  // Explicit PDF.js memory cleanup on unmount
+  // Explicit PDF.js and native PdfRenderer memory cleanup on unmount
   useEffect(() => {
     const ref = pdfWebViewRef;
     return () => {
       ref.current?.injectJavaScript(
         'if (window.__IQRA_PDF__ && window.__IQRA_PDF__.destroy) { window.__IQRA_PDF__.destroy(); } true;'
       );
+      if (nativePdfSessionRef.current) {
+        void closeNativePdf(nativePdfSessionRef.current);
+        nativePdfSessionRef.current = null;
+      }
     };
   }, []);
+
+  // Render the active page when using native disk-backed PdfRenderer (> 40 MB PDFs)
+  useEffect(() => {
+    if (pdfMode !== 'native' || !nativePdfSessionId) {
+      return;
+    }
+    const seq = ++nativePdfRenderSeqRef.current;
+    const baseWidth = Math.max(
+      280,
+      windowWidth - (isTabletSplit ? (wideInspector ? 440 : 340) : 0)
+    );
+    const renderWidthPx = Math.min(
+      2000,
+      Math.max(960, Math.round(baseWidth * (pdfZoom > 1.25 ? 2 : 1.5)))
+    );
+
+    let active = true;
+    const timer = setTimeout(() => {
+      if (!active || seq !== nativePdfRenderSeqRef.current) return;
+      setNativePdfRendering(true);
+      void renderNativePdfPage(nativePdfSessionId, Math.max(0, pdfPage - 1), renderWidthPx)
+        .then((res) => {
+          if (!active || seq !== nativePdfRenderSeqRef.current || !res) return;
+          setNativePdfPageImage({
+            uri: res.imageUri,
+            width: res.width,
+            height: res.height,
+          });
+        })
+        .catch((err: unknown) => {
+          if (!active || seq !== nativePdfRenderSeqRef.current) return;
+          setError(err instanceof Error ? err.message : 'Unable to render PDF page.');
+        })
+        .finally(() => {
+          if (active && seq === nativePdfRenderSeqRef.current) {
+            setNativePdfRendering(false);
+          }
+        });
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [pdfMode, nativePdfSessionId, pdfPage, pdfZoom, windowWidth, isTabletSplit, wideInspector]);
 
   // Group saved PDF highlights by page string so WebView re-renders them on open/page/zoom/theme
   const pdfHighlightsByPage = useMemo(() => {
@@ -536,13 +635,49 @@ export default function ReaderScreen(): React.JSX.Element {
   const changePdfPage = (nextPage: number): void => {
     const clamped = Math.max(1, Math.min(Math.max(1, pdfNumPages), nextPage));
     setPdfPage(clamped);
-    pdfWebViewRef.current?.injectJavaScript(`window.__IQRA_PDF__.goToPage(${clamped}); true;`);
+    if (pdfMode === 'native') {
+      const pct = pdfNumPages > 0 ? Math.min(100, Math.round((clamped / pdfNumPages) * 100)) : 0;
+      void handleSaveProgress(String(clamped), pct, `Page ${clamped}`);
+    } else {
+      pdfWebViewRef.current?.injectJavaScript(`window.__IQRA_PDF__.goToPage(${clamped}); true;`);
+    }
   };
 
   const changePdfZoom = (nextZoom: number): void => {
     const clamped = Math.max(0.75, Math.min(3.0, Math.round(nextZoom * 4) / 4));
     setPdfZoom(clamped);
-    pdfWebViewRef.current?.injectJavaScript(`window.__IQRA_PDF__.setZoom(${clamped}); true;`);
+    if (pdfMode === 'webview') {
+      pdfWebViewRef.current?.injectJavaScript(`window.__IQRA_PDF__.setZoom(${clamped}); true;`);
+    }
+  };
+
+  const handleCapturePdfPageForOcr = async (): Promise<void> => {
+    if (pdfMode === 'native') {
+      if (!nativePdfSessionId || nativePdfOcrBusy) return;
+      setNativePdfOcrBusy(true);
+      try {
+        const b64 = await renderNativePdfPageBase64(
+          nativePdfSessionId,
+          Math.max(0, pdfPage - 1),
+          1400
+        );
+        if (!b64) {
+          showNotice('Could not capture this PDF page for OCR.');
+          return;
+        }
+        setPdfOcrBase64(b64);
+        setPdfOcrLabel(`${book?.title ?? 'PDF'} · Page ${pdfPage}`);
+        setOcrModalOpen(true);
+      } catch (err: unknown) {
+        showNotice(err instanceof Error ? err.message : 'Unable to capture page for OCR.');
+      } finally {
+        setNativePdfOcrBusy(false);
+      }
+      return;
+    }
+    pdfWebViewRef.current?.injectJavaScript(
+      'if (window.__IQRA_PDF__ && window.__IQRA_PDF__.captureCurrentPage) { window.__IQRA_PDF__.captureCurrentPage(); } true;'
+    );
   };
 
   const changeEpubChapter = (nextIndex: number): void => {
@@ -1080,38 +1215,87 @@ export default function ReaderScreen(): React.JSX.Element {
                   }}
                 >
                   <AppText variant="caption" tone="warning" style={{ flex: 1 }}>
-                    Scanned page — no embedded text layer detected.
+                    {pdfMode === 'native'
+                      ? 'Native streaming mode — use OCR Page to extract or explain text.'
+                      : 'Scanned page — no embedded text layer detected.'}
                   </AppText>
                   <Pressable
                     accessibilityRole="button"
-                    onPress={() => {
-                      pdfWebViewRef.current?.injectJavaScript(
-                        'if (window.__IQRA_PDF__ && window.__IQRA_PDF__.captureCurrentPage) { window.__IQRA_PDF__.captureCurrentPage(); } true;'
-                      );
-                    }}
+                    disabled={nativePdfOcrBusy}
+                    onPress={() => void handleCapturePdfPageForOcr()}
                     style={[
                       styles.selAction,
                       {
                         backgroundColor: theme.colors.accent,
                         borderRadius: theme.radii.sm,
+                        opacity: nativePdfOcrBusy ? 0.6 : 1,
                       },
                     ]}
                   >
                     <Camera size={14} color={theme.colors.onAccent} strokeWidth={1.75} />
                     <AppText variant="caption" tone="onAccent">
-                      OCR Page
+                      {nativePdfOcrBusy ? 'Capturing…' : 'OCR Page'}
                     </AppText>
                   </Pressable>
                 </View>
               ) : null}
-              <WebView
-                ref={pdfWebViewRef as React.RefObject<never>}
-                originWhitelist={['*']}
-                source={{ html: pdfShellHtml }}
-                javaScriptEnabled
-                onMessage={handlePdfMessage}
-                style={{ flex: 1, backgroundColor: paperColors.background }}
-              />
+              {pdfMode === 'native' ? (
+                <ScrollView
+                  style={{ flex: 1, backgroundColor: paperColors.background }}
+                  contentContainerStyle={{
+                    flexGrow: 1,
+                    alignItems: 'center',
+                    justifyContent: nativePdfPageImage ? 'flex-start' : 'center',
+                    paddingVertical: 12,
+                  }}
+                >
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={pdfZoom > 1}
+                    contentContainerStyle={{ alignItems: 'center', justifyContent: 'center' }}
+                  >
+                    {nativePdfPageImage ? (
+                      (() => {
+                        const baseW = Math.max(
+                          280,
+                          windowWidth - (isTabletSplit ? (wideInspector ? 440 : 340) : 0) - 16
+                        );
+                        const displayW = Math.round(baseW * pdfZoom);
+                        const displayH = Math.round(
+                          (displayW / Math.max(1, nativePdfPageImage.width)) *
+                            nativePdfPageImage.height
+                        );
+                        return (
+                          <Image
+                            source={{ uri: nativePdfPageImage.uri }}
+                            resizeMode="contain"
+                            accessibilityLabel={`PDF page ${pdfPage} of ${pdfNumPages}`}
+                            style={{
+                              width: displayW,
+                              height: displayH,
+                              backgroundColor: '#FFFFFF',
+                              opacity: nativePdfRendering ? 0.72 : 1,
+                            }}
+                          />
+                        );
+                      })()
+                    ) : (
+                      <AppText variant="bodySmall" tone="muted">
+                        {nativePdfRendering ? 'Rendering page…' : 'Loading PDF page…'}
+                      </AppText>
+                    )}
+                  </ScrollView>
+                </ScrollView>
+              ) : (
+                <WebView
+                  ref={pdfWebViewRef as React.RefObject<never>}
+                  originWhitelist={['*']}
+                  source={{ html: pdfShellHtml }}
+                  javaScriptEnabled
+                  onMessage={handlePdfMessage}
+                  style={{ flex: 1, backgroundColor: paperColors.background }}
+                />
+              )}
             </View>
           ) : epub ? (
             <WebView
