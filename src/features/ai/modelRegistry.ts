@@ -26,7 +26,7 @@ export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta
 export const NVIDIA_API_BASE = 'https://integrate.api.nvidia.com/v1';
 
 /**
- * Verified model registry (Dec 2026 official docs + live NVIDIA /v1/models check).
+ * Verified model registry (official docs + live NVIDIA NIM API verification).
  * Keep model identifiers and modality capabilities here — never hardcode inside UI screens.
  */
 export const MODEL_REGISTRY: readonly ModelConfig[] = [
@@ -47,31 +47,15 @@ export const MODEL_REGISTRY: readonly ModelConfig[] = [
   },
   {
     id: 'z-ai/glm-5.3-flash',
-    label: 'GLM 5.3 Flash (NVIDIA NIM)',
+    label: 'GLM 5.3 Flash (NVIDIA NIM · Text & Vision)',
     provider: 'nvidia',
     supportsStreaming: true,
     supportsJsonMode: false,
-    defaultMaxOutputTokens: 1600,
+    defaultMaxOutputTokens: 1800,
     capabilities: {
       text: true,
-      // Official NVIDIA NIM docs confirm native image input; does NOT support audio.
+      // Official NVIDIA NIM docs confirm native image input; does NOT support audio transcription.
       vision: true,
-      audio: false,
-      supportedLanguages: ['en', 'ur', 'ar', 'mixed'],
-      verifiedForUrduAudio: false,
-    },
-  },
-  {
-    id: 'nvidia/nemotron-3.5-bolt-e4b',
-    label: 'Nemotron 3.5 Bolt e4b (NVIDIA NIM)',
-    provider: 'nvidia',
-    supportsStreaming: true,
-    supportsJsonMode: false,
-    defaultMaxOutputTokens: 1200,
-    capabilities: {
-      // Official NVIDIA docs: post-trained as a text-focused conversational agent (no audio/OCR guarantee).
-      text: true,
-      vision: false,
       audio: false,
       supportedLanguages: ['en', 'ur', 'ar', 'mixed'],
       verifiedForUrduAudio: false,

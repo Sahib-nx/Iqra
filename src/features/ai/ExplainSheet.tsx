@@ -17,9 +17,6 @@ import { SaveToNoteModal } from '@/features/voice/SaveToNoteModal';
 import { formatExplanationForNote } from '@/features/voice/noteOrganizer';
 import { ShareToRoomModal } from '@/features/rooms/ShareToRoomModal';
 import {
-  addAiMessage,
-  createAiConversation,
-  createSqliteExplanationCache,
   DEFAULT_AI_USER_SETTINGS,
   getAiUserSettings,
   saveExplanationPrivately,
@@ -29,7 +26,7 @@ import { aiKeyStore } from '@/services/aiKeyStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useTheme } from '@/theme/ThemeProvider';
 import type { StreamPhase } from './adapters/sseTransport';
-import { createAiRouter } from './router';
+import { sharedAiRouter } from './sharedRouter';
 import {
   AiProviderError,
   type AiConversationTurn,
@@ -57,14 +54,14 @@ const DETAIL_OPTIONS: readonly { key: AiDetailLevel; label: string }[] = [
   { key: 'example', label: 'Example' },
 ];
 
-const routerSingleton = createAiRouter({
-  cache: createSqliteExplanationCache(),
-});
-
 interface FollowUpEntry {
   id: string;
   question: string;
   result: AiResponseResult;
+}
+
+function makeExplainRequestId(prefix: string, seq: number): string {
+  return `${prefix}-${Date.now()}-${seq}`;
 }
 
 function phaseLabel(phase: StreamPhase, provider: AiProviderId): string {
@@ -102,7 +99,6 @@ export function ExplainSheet({
   const [followUpError, setFollowUpError] = useState<string | null>(null);
   const [result, setResult] = useState<AiResponseResult | null>(null);
 
-  const [conversationId, setConversationId] = useState<string | null>(null);
   const [followUps, setFollowUps] = useState<FollowUpEntry[]>([]);
   const [followUpInput, setFollowUpInput] = useState('');
   const [followUpLoading, setFollowUpLoading] = useState(false);
@@ -149,8 +145,9 @@ export function ExplainSheet({
       setActiveProvider(opts.preferredProvider ?? 'gemini');
 
       try {
-        const res = await routerSingleton.explain({
+        const res = await sharedAiRouter.explain({
           requestId: reqId,
+          scopeKey: `explain_sheet:${context.bookId}`,
           task: 'explain_selection',
           context,
           language: effLang,
@@ -161,13 +158,13 @@ export function ExplainSheet({
           enableStreaming: true,
           signal: controller.signal,
           onPhase: (nextPhase, provider) => {
-            if (!controller.signal.aborted) {
+            if (!controller.signal.aborted && abortRef.current === controller) {
               setPhase(nextPhase);
               setActiveProvider(provider);
             }
           },
         });
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && abortRef.current === controller) {
           setResult(res);
           setActiveProvider(res.provider);
         }
@@ -296,19 +293,25 @@ export function ExplainSheet({
     }
   };
 
-  const handleSendFollowUp = async (): Promise<void> => {
-    const question = followUpInput.trim();
+  const handleSendFollowUp = async (
+    overrideQuestion?: string,
+    preferredProvider?: AiProviderId
+  ): Promise<void> => {
+    const question = (overrideQuestion ?? followUpInput).trim();
     if (!question || followUpLoading || !result) return;
 
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    userCancelledRef.current = false;
     requestCounterRef.current += 1;
-    const reqId = `followup-${Date.now()}-${requestCounterRef.current}`;
+    const reqId = makeExplainRequestId('followup', requestCounterRef.current);
 
+    setFollowUpInput(question);
     setFollowUpLoading(true);
     setFollowUpError(null);
     setPhase('connecting');
+    setActiveProvider(preferredProvider ?? result.provider);
 
     const history: AiConversationTurn[] = [
       { role: 'assistant', content: result.data.simple_explanation },
@@ -319,8 +322,9 @@ export function ExplainSheet({
     ];
 
     try {
-      const followRes = await routerSingleton.explain({
+      const followRes = await sharedAiRouter.explain({
         requestId: reqId,
+        scopeKey: `explain_sheet:${context.bookId}`,
         task: 'reading_followup',
         context,
         language,
@@ -328,55 +332,34 @@ export function ExplainSheet({
         settings,
         followUpQuestion: question,
         history,
+        preferredProvider,
+        enableStreaming: true,
         signal: controller.signal,
         onPhase: (nextPhase, provider) => {
-          setPhase(nextPhase);
-          setActiveProvider(provider);
+          if (!controller.signal.aborted && abortRef.current === controller) {
+            setPhase(nextPhase);
+            setActiveProvider(provider);
+          }
         },
       });
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || abortRef.current !== controller) return;
 
       setFollowUps((prev) => [
         ...prev,
         { id: reqId, question, result: followRes },
       ]);
       setFollowUpInput('');
-
-      // Persist conversation privately in SQLite (best effort)
-      try {
-        const convId =
-          conversationId ??
-          (
-            await createAiConversation({
-              bookId: context.bookId,
-              title: context.selectedText.slice(0, 80) || context.bookTitle,
-            })
-          ).id;
-        setConversationId(convId);
-        await addAiMessage({
-          conversationId: convId,
-          role: 'user',
-          content: question,
-          taskType: 'reading_followup',
-        });
-        await addAiMessage({
-          conversationId: convId,
-          role: 'assistant',
-          content: followRes.data.simple_explanation,
-          provider: followRes.provider,
-          model: followRes.model,
-          taskType: 'reading_followup',
-        });
-      } catch {
-        // Do not hide successful explanation if local chat persistence fails
-      }
+      // Selected-text explanations operate in temporary mode: follow-ups stay in memory
+      // and are NOT automatically added to persistent reading conversation history.
     } catch (err: unknown) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || abortRef.current !== controller) return;
       if (err instanceof AiProviderError && err.kind !== 'cancelled') {
         setFollowUpError(err.message);
+      } else if (!(err instanceof AiProviderError)) {
+        setFollowUpError('Could not answer follow-up. Your question is preserved — tap Retry.');
       }
     } finally {
-      if (!controller.signal.aborted) {
+      if (abortRef.current === controller) {
         setFollowUpLoading(false);
       }
     }
@@ -540,6 +523,38 @@ export function ExplainSheet({
               {res.data.scholar_referral_note}
             </AppText>
     </View>
+        ) : null}
+
+        {res.data.follow_up_questions.length > 0 ? (
+          <View style={{ gap: theme.spacing.xs }}>
+            <AppText variant="caption" tone="secondary">
+              SUGGESTED FOLLOW-UPS
+            </AppText>
+            <View style={styles.controlsRow}>
+              {res.data.follow_up_questions.map((q, idx) => (
+                <Pressable
+                  key={`${q}-${idx}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Ask follow-up: ${q}`}
+                  disabled={followUpLoading}
+                  onPress={() => void handleSendFollowUp(q)}
+                  style={[
+                    styles.chip,
+                    {
+                      borderColor: theme.colors.borderStrong,
+                      backgroundColor: theme.colors.surfaceSubtle,
+                      borderRadius: theme.radii.sm,
+                      opacity: followUpLoading ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <AppText variant="caption" tone="accent" language={textLang} urduScript={script}>
+                    {q}
+                  </AppText>
+                </Pressable>
+              ))}
+            </View>
+          </View>
         ) : null}
     </View>
     );
@@ -956,9 +971,30 @@ export function ExplainSheet({
     </View>
               ) : null}
               {followUpError ? (
-                <AppText variant="caption" tone="danger">
-                  {followUpError}
-                </AppText>
+                <View style={{ gap: 6 }}>
+                  <AppText variant="caption" tone="danger">
+                    {followUpError}
+                  </AppText>
+                  <View style={styles.controlsRow}>
+                    <AppButton
+                      label="Retry"
+                      variant="secondary"
+                      onPress={() => void handleSendFollowUp()}
+                    />
+                    {canSwitchProvider ? (
+                      <AppButton
+                        label={`Switch to ${activeProvider === 'gemini' ? 'NVIDIA' : 'Gemini'}`}
+                        variant="ghost"
+                        onPress={() =>
+                          void handleSendFollowUp(
+                            undefined,
+                            activeProvider === 'gemini' ? 'nvidia' : 'gemini'
+                          )
+                        }
+                      />
+                    ) : null}
+                  </View>
+                </View>
               ) : null}
     </View>
           </>

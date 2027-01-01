@@ -46,10 +46,19 @@ export interface OcrCaptureModalProps {
   chapterLabel?: string | null;
   locatorType: LocatorType;
   locatorValue: string;
-  /** Optional pre-captured image (used for scanned PDF page OCR fallback) */
+  /** Optional pre-captured image (used for physical book photo flows) */
   initialBase64?: string | null;
   initialMimeType?: string | null;
   initialSourceLabel?: string | null;
+  /**
+   * Deferred PDF page capture callback: called ONLY AFTER the user checks the
+   * explicit consent checkbox and taps Extract Text (OCR). Never captures early.
+   */
+  onCaptureCurrentPage?: () => Promise<{
+    base64: string;
+    mimeType?: string;
+    sourceLabel?: string;
+  } | null>;
   onClose: () => void;
   onExplainText: (text: string) => void;
   onSaveToNotes: (title: string, body: string) => Promise<void>;
@@ -75,6 +84,7 @@ export function OcrCaptureModal({
   initialBase64 = null,
   initialMimeType = 'image/jpeg',
   initialSourceLabel = null,
+  onCaptureCurrentPage,
   onClose,
   onExplainText,
   onSaveToNotes,
@@ -120,6 +130,8 @@ export function OcrCaptureModal({
       setOcrText('');
       setOcrMeta(null);
       setProcessing(false);
+      // Always require fresh explicit consent on each OCR open
+      setConsentAccepted(false);
       if (initialBase64) {
         setImageBase64(initialBase64);
         setImageMime(initialMimeType || 'image/jpeg');
@@ -210,12 +222,12 @@ export function OcrCaptureModal({
   };
 
   const handleRunOcr = async (): Promise<void> => {
-    if (!imageBase64) {
-      setError('Capture or select a page image first.');
+    if (!consentAccepted) {
+      setError('Confirm the privacy notice before capturing or sending this page image for OCR.');
       return;
     }
-    if (!consentAccepted) {
-      setError('Confirm the privacy notice before sending this page image for OCR.');
+    if (!imageBase64 && !onCaptureCurrentPage) {
+      setError('Capture or select a page image first.');
       return;
     }
     abortRef.current?.abort();
@@ -224,10 +236,28 @@ export function OcrCaptureModal({
 
     setProcessing(true);
     setError(null);
+    let capturedBase64 = imageBase64;
+    let capturedMime = imageMime;
     try {
+      // Deferred capture: never reads/captures the rendered PDF page before consent
+      if (!capturedBase64 && onCaptureCurrentPage) {
+        const captured = await onCaptureCurrentPage();
+        if (controller.signal.aborted) return;
+        if (!captured || !captured.base64) {
+          throw new Error('Could not capture the current PDF page. Wait for it to finish rendering and retry.');
+        }
+        capturedBase64 = captured.base64;
+        capturedMime = captured.mimeType || 'image/jpeg';
+        setImageBase64(capturedBase64);
+        setImageMime(capturedMime);
+      }
+      if (!capturedBase64) {
+        throw new Error('Image data is empty. Please try again.');
+      }
+
       const res = await extractTextFromImageBase64({
-        base64: imageBase64,
-        mimeType: imageMime,
+        base64: capturedBase64,
+        mimeType: capturedMime,
         languageHint,
         signal: controller.signal,
       });
@@ -239,19 +269,27 @@ export function OcrCaptureModal({
         latencyMs: res.latencyMs,
         warnings: res.warnings,
       });
-      // Immediately delete temporary photo from disk once text is extracted
+      // Immediately release temporary photo & page image bytes once text is extracted
       const oldUri = tempUriRef.current;
       setTempUri(null);
+      setImageBase64(null);
       await deleteTempOcrFile(oldUri);
     } catch (err: unknown) {
       if (controller.signal.aborted) return;
       if (err instanceof AiProviderError && err.kind === 'cancelled') return;
+      // Clean up temporary captured page image on failure too
+      if (onCaptureCurrentPage && !initialBase64) {
+        setImageBase64(null);
+      }
       setError(
         err instanceof Error
           ? err.message
           : 'OCR failed. Retake in brighter lighting or type the passage manually.'
       );
     } finally {
+      if (controller.signal.aborted && onCaptureCurrentPage) {
+        setImageBase64(null);
+      }
       if (!controller.signal.aborted) {
         setProcessing(false);
       }
@@ -294,9 +332,10 @@ export function OcrCaptureModal({
           PRIVACY & COPYRIGHT NOTICE
         </AppText>
         <AppText variant="caption" tone="secondary">
-          Only the single page image you choose is sent directly to Gemini using your own API key.
-          Raw photos are never stored in اقرأ or Supabase and temporary copies are deleted after
-          processing or cancellation.
+          Only the single page image you approve is sent directly to your configured AI vision
+          provider (Gemini primary, or optional NVIDIA GLM-5.3-Flash backup via your BYOK key).
+          Raw images are never stored in اقرأ or Supabase and temporary copies are deleted after
+          extraction, cancellation, or failure.
         </AppText>
       </View>
 
@@ -395,7 +434,7 @@ export function OcrCaptureModal({
         </Surface>
       )}
 
-      {imageBase64 ? (
+      {imageBase64 || onCaptureCurrentPage ? (
         <View style={{ gap: theme.spacing.sm }}>
           <Pressable
             accessibilityRole="checkbox"
@@ -413,8 +452,8 @@ export function OcrCaptureModal({
             ]}
           >
             <AppText variant="caption" tone={consentAccepted ? 'accent' : 'secondary'}>
-              {consentAccepted ? '✓ ' : '○ '}I consent to send this single image to Gemini (BYOK)
-              for OCR extraction only.
+              {consentAccepted ? '✓ ' : '○ '}I consent to capture this rendered page and send it to
+              my selected AI provider (BYOK) for OCR text extraction only.
             </AppText>
           </Pressable>
 

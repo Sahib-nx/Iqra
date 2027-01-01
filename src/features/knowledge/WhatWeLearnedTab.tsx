@@ -77,6 +77,7 @@ export function WhatWeLearnedTab({
         sourceText,
         bookTitle: bookTitle || null,
         chapterLabel: chapterLabel || null,
+        entityKey: [bookTitle, chapterLabel, title].filter(Boolean).join('|') || null,
         language,
         signal: controller.signal,
       });

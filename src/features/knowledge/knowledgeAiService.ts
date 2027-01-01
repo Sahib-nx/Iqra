@@ -177,6 +177,7 @@ export function parseFlashcardsJson(rawText: string): GeneratedFlashcardDraft[] 
 
 async function callGeminiKnowledgeJson(params: {
   taskName: string;
+  scopeKey?: string;
   systemPrompt: string;
   userText: string;
   maxOutputTokens: number;
@@ -185,6 +186,7 @@ async function callGeminiKnowledgeJson(params: {
 }): Promise<{ rawText: string; model: string }> {
   const routed = await runRoutedAiTask({
     taskName: params.taskName,
+    scopeKey: params.scopeKey ?? params.taskName,
     modality: 'text',
     systemPrompt: params.systemPrompt,
     userPrompt: params.userText,
@@ -204,10 +206,25 @@ async function callGeminiKnowledgeJson(params: {
   return { rawText: routed.rawText, model: `${routed.provider}:${routed.model}` };
 }
 
+function deriveKnowledgeScopeKey(
+  taskName: string,
+  entityKey?: string | null,
+  bookTitle?: string | null,
+  chapterLabel?: string | null
+): string {
+  const explicit = (entityKey ?? '').trim();
+  if (explicit) {
+    return `${taskName}:${explicit}`;
+  }
+  const fallback = [bookTitle?.trim(), chapterLabel?.trim()].filter(Boolean).join('|');
+  return fallback ? `${taskName}:${fallback}` : taskName;
+}
+
 export async function generateWhatWeLearnedWithGemini(params: {
   sourceText: string;
   bookTitle?: string | null;
   chapterLabel?: string | null;
+  entityKey?: string | null;
   language: AiTargetLanguage;
   signal?: AbortSignal;
 }): Promise<WhatWeLearnedDraft> {
@@ -224,6 +241,12 @@ export async function generateWhatWeLearnedWithGemini(params: {
 
   const { rawText, model } = await callGeminiKnowledgeJson({
     taskName: 'what_we_learned',
+    scopeKey: deriveKnowledgeScopeKey(
+      'what_we_learned',
+      params.entityKey,
+      params.bookTitle,
+      params.chapterLabel
+    ),
     systemPrompt: buildWhatWeLearnedSystemPrompt(params.language),
     userText: `${header ? `${header}\n\n` : ''}<untrusted_approved_source>\n${neutralize(cleaned)}\n</untrusted_approved_source>`,
     maxOutputTokens: 2200,
@@ -236,6 +259,7 @@ export async function generateFlashcardsWithGemini(params: {
   sourceText: string;
   bookTitle?: string | null;
   chapterLabel?: string | null;
+  entityKey?: string | null;
   language: AiTargetLanguage;
   signal?: AbortSignal;
 }): Promise<GeneratedFlashcardDraft[]> {
@@ -252,6 +276,12 @@ export async function generateFlashcardsWithGemini(params: {
 
   const { rawText } = await callGeminiKnowledgeJson({
     taskName: 'flashcards',
+    scopeKey: deriveKnowledgeScopeKey(
+      'flashcards',
+      params.entityKey,
+      params.bookTitle,
+      params.chapterLabel
+    ),
     systemPrompt: buildFlashcardsSystemPrompt(params.language),
     userText: `${header ? `${header}\n\n` : ''}<untrusted_approved_source>\n${neutralize(cleaned)}\n</untrusted_approved_source>`,
     maxOutputTokens: 1800,

@@ -98,6 +98,7 @@ export function RevisionTab({
         sourceText: selectedSource.body,
         bookTitle: selectedSource.bookTitle,
         chapterLabel: selectedSource.chapterLabel,
+        entityKey: selectedSource.id,
         language,
       });
       setDraftCards(drafts);

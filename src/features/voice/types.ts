@@ -1,13 +1,13 @@
 import type { LocatorType } from '@/domain/models';
 
-export type VoiceSpokenLanguage = 'ur' | 'en' | 'auto';
+export type VoiceSpokenLanguage = 'ur' | 'en' | 'ar' | 'auto';
 
 /**
  * Roman Urdu is an output-script preference — NOT a separate spoken language.
  */
 export type UrduOutputScript = 'urdu_script' | 'roman_urdu';
 
-export type TranslationDirection = 'ur_to_en' | 'en_to_ur';
+export type TranslationDirection = 'ur_to_en' | 'en_to_ur' | 'to_en' | 'to_ur' | 'to_ar';
 
 export interface VoiceTranscriptResult {
   /** Immutable original ASR output returned by the model. */

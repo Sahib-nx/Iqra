@@ -19,13 +19,15 @@ export function buildTranscriptionSystemPrompt(
   const languageGuide =
     spokenLanguage === 'en'
       ? 'The speaker selected English. Transcribe in English while preserving any Arabic/Islamic terms accurately.'
-      : spokenLanguage === 'ur'
-        ? outputScript === 'roman_urdu'
-          ? 'The speaker selected Urdu with Roman Urdu output script preference. Transcribe the spoken Urdu accurately using standard readable Roman Urdu (Latin letters), preserving English words and Arabic/Islamic terms.'
-          : 'The speaker selected Urdu with Urdu script output preference. Transcribe in Perso-Arabic Urdu script (اُردو), NOT Devanagari/Hindi and NOT Roman Urdu, preserving any English words or Arabic/Islamic terms clearly.'
-        : outputScript === 'roman_urdu'
-          ? 'Auto language detection enabled. Transcribe English in English, Arabic terms carefully, and Urdu phrases in Roman Urdu (Latin letters).'
-          : 'Auto language detection enabled. Transcribe English in English, Arabic terms carefully, and Urdu phrases in Perso-Arabic Urdu script (اُردو), NOT Devanagari/Hindi.';
+      : spokenLanguage === 'ar'
+        ? 'The speaker selected Arabic. Transcribe accurately in Arabic script preserving vowel markings/diacritics where clearly heard.'
+        : spokenLanguage === 'ur'
+          ? outputScript === 'roman_urdu'
+            ? 'The speaker selected Urdu with Roman Urdu output script preference. Transcribe the spoken Urdu accurately using standard readable Roman Urdu (Latin letters), preserving English words and Arabic/Islamic terms.'
+            : 'The speaker selected Urdu with Urdu script output preference. Transcribe in Perso-Arabic Urdu script (اُردو), NOT Devanagari/Hindi and NOT Roman Urdu, preserving any English words or Arabic/Islamic terms clearly.'
+          : outputScript === 'roman_urdu'
+            ? 'Auto language detection enabled. Transcribe English in English, Arabic in Arabic script, and Urdu phrases in Roman Urdu (Latin letters).'
+            : 'Auto language detection enabled. Transcribe English in English, Arabic in Arabic script, and Urdu phrases in Perso-Arabic Urdu script (اُردو), NOT Devanagari/Hindi.';
 
   return [
     'You are Iqra Voice Transcriber. Transcribe the attached audio as faithfully as possible.',
@@ -48,6 +50,7 @@ export async function transcribeAudioWithGemini(params: {
   // Routed with modality='audio' so createAiRouter NEVER falls back to text-only/vision-only NVIDIA models
   const routed = await runRoutedAiTask({
     taskName: 'voice_transcribe',
+    scopeKey: 'voice_transcribe',
     modality: 'audio',
     systemPrompt: buildTranscriptionSystemPrompt(params.spokenLanguage, params.outputScript),
     userPrompt: 'Transcribe this audio recording following the system instructions.',
@@ -57,6 +60,7 @@ export async function transcribeAudioWithGemini(params: {
     },
     maxOutputTokens: 1200,
     timeoutMs: VOICE_REQUEST_TIMEOUT_MS,
+    expectJson: true,
     modelOverride: params.model,
     signal: params.signal,
   });
@@ -120,6 +124,7 @@ export async function improvePunctuationWithGemini(params: {
 }): Promise<string> {
   const routed = await runRoutedAiTask({
     taskName: 'voice_punctuation',
+    scopeKey: 'voice_punctuation',
     modality: 'text',
     systemPrompt: [
       'You add punctuation and clean capitalization only.',
@@ -130,6 +135,7 @@ export async function improvePunctuationWithGemini(params: {
     userPrompt: `<source_transcript>\n${params.sourceText}\n</source_transcript>`,
     maxOutputTokens: 1000,
     timeoutMs: VOICE_REQUEST_TIMEOUT_MS,
+    expectJson: true,
     modelOverride: params.model,
     signal: params.signal,
   });
@@ -142,7 +148,16 @@ export async function improvePunctuationWithGemini(params: {
       message: 'Punctuation cleanup returned invalid formatting. Please retry.',
     });
   }
-  const parsed = JSON.parse(jsonStr) as { punctuated?: unknown };
+  let parsed: { punctuated?: unknown };
+  try {
+    parsed = JSON.parse(jsonStr) as { punctuated?: unknown };
+  } catch {
+    throw new AiProviderError({
+      kind: 'malformed_output',
+      provider: routed.provider,
+      message: 'Punctuation cleanup returned incomplete formatting. Please retry.',
+    });
+  }
   const cleaned = typeof parsed.punctuated === 'string' ? parsed.punctuated.trim() : '';
   if (!cleaned) {
     throw new AiProviderError({
@@ -172,12 +187,15 @@ export async function translateTextWithGemini(params: {
   signal?: AbortSignal;
 }): Promise<TranslationResult> {
   const targetDesc =
-    params.direction === 'ur_to_en'
-      ? 'Translate from Urdu into clear, accurate English.'
-      : 'Translate from English into clear, natural Urdu using Perso-Arabic Urdu script (اُردو), NOT Roman Urdu.';
+    params.direction === 'ur_to_en' || params.direction === 'to_en'
+      ? 'Translate the source text into clear, accurate English.'
+      : params.direction === 'to_ar'
+        ? 'Translate the source text into clear, accurate Modern Standard Arabic (العربية) using proper Arabic script, preserving Islamic terminology faithfully.'
+        : 'Translate the source text into clear, natural Urdu using Perso-Arabic Urdu script (اُردو), NOT Roman Urdu.';
 
   const routed = await runRoutedAiTask({
     taskName: 'voice_translate',
+    scopeKey: 'voice_translate',
     modality: 'text',
     systemPrompt: [
       'You are Iqra Translator. Translate faithfully while respecting Islamic terminology.',
@@ -191,6 +209,7 @@ export async function translateTextWithGemini(params: {
     userPrompt: `<source_text>\n${params.sourceText}\n</source_text>`,
     maxOutputTokens: 1200,
     timeoutMs: VOICE_REQUEST_TIMEOUT_MS,
+    expectJson: true,
     modelOverride: params.model,
     signal: params.signal,
   });
@@ -203,11 +222,24 @@ export async function translateTextWithGemini(params: {
       message: 'Translation returned invalid formatting. Please retry.',
     });
   }
-  const parsed = JSON.parse(jsonStr) as {
+  let parsed: {
     translated_text?: unknown;
     preserved_terms?: unknown;
     ambiguity_note?: unknown;
   };
+  try {
+    parsed = JSON.parse(jsonStr) as {
+      translated_text?: unknown;
+      preserved_terms?: unknown;
+      ambiguity_note?: unknown;
+    };
+  } catch {
+    throw new AiProviderError({
+      kind: 'malformed_output',
+      provider: routed.provider,
+      message: 'Translation returned incomplete formatting. Please retry.',
+    });
+  }
   const translatedText =
     typeof parsed.translated_text === 'string' ? parsed.translated_text.trim() : '';
   if (!translatedText) {

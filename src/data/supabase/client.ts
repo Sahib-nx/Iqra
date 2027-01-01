@@ -51,6 +51,30 @@ export function getSupabaseStatus(): SupabaseStatus {
 
 let cachedClient: SupabaseClient | null = null;
 let appStateListenerAttached = false;
+let lastObservedAuthUserId: string | null = null;
+let authCacheClearHook: (() => Promise<void>) | null = null;
+
+/**
+ * Registers an optional local cache-clear hook invoked automatically whenever
+ * the Supabase session signs out or switches to a different user ID.
+ */
+export function registerAuthCacheClearHook(hook: (() => Promise<void>) | null): void {
+  authCacheClearHook = hook;
+}
+
+function notifyAuthCacheChange(event: AuthChangeEvent, session: Session | null): void {
+  const nextUserId = session?.user?.id?.trim() || null;
+  const switchedAccount =
+    lastObservedAuthUserId !== null &&
+    nextUserId !== null &&
+    lastObservedAuthUserId !== nextUserId;
+  const signedOut = event === 'SIGNED_OUT' || (lastObservedAuthUserId !== null && nextUserId === null);
+  lastObservedAuthUserId = nextUserId;
+
+  if ((signedOut || switchedAccount) && authCacheClearHook) {
+    void authCacheClearHook().catch(() => {});
+  }
+}
 
 export function getSupabaseClient(): SupabaseClient | null {
   const cfg = readSupabaseConfig();
@@ -73,6 +97,14 @@ export function getSupabaseClient(): SupabaseClient | null {
   // Start auto-refresh immediately on cold launch when already foregrounded.
   if (AppState.currentState === 'active') {
     void cachedClient.auth.startAutoRefresh();
+  }
+
+  // Clear local account-scoped explanation caches automatically on sign-out or account switch
+  // (including remote session revocation or token replacement).
+  if (typeof cachedClient.auth?.onAuthStateChange === 'function') {
+    cachedClient.auth.onAuthStateChange((event, session) => {
+      notifyAuthCacheChange(event, session);
+    });
   }
 
   if (!appStateListenerAttached) {
@@ -129,4 +161,5 @@ export function subscribeToAuthState(
  */
 export function __resetSupabaseClientForTests(): void {
   cachedClient = null;
+  lastObservedAuthUserId = null;
 }

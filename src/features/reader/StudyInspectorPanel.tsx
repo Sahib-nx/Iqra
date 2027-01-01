@@ -127,6 +127,7 @@ export function StudyInspectorPanel({
 
     try {
       const res = await organizeNoteWithGemini({
+        noteId: note.id,
         noteBody: note.body,
         signal: controller.signal,
       });

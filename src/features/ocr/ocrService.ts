@@ -71,12 +71,14 @@ export function parseOcrJsonResponse(params: {
   rawText: string;
   model: string;
   latencyMs: number;
+  provider?: 'gemini' | 'nvidia';
 }): OcrExtractionResult {
+  const provider = params.provider ?? 'gemini';
   const jsonStr = extractJsonObjectText(params.rawText);
   if (!jsonStr) {
     throw new AiProviderError({
       kind: 'malformed_output',
-      provider: 'gemini',
+      provider,
       message: 'Could not read OCR response format. Please retry with a clearer photo.',
     });
   }
@@ -91,7 +93,7 @@ export function parseOcrJsonResponse(params: {
   } catch {
     throw new AiProviderError({
       kind: 'malformed_output',
-      provider: 'gemini',
+      provider,
       message: 'OCR returned incomplete formatting. Please retry.',
     });
   }
@@ -102,7 +104,7 @@ export function parseOcrJsonResponse(params: {
   if (!extractedText) {
     throw new AiProviderError({
       kind: 'malformed_output',
-      provider: 'gemini',
+      provider,
       message: 'No readable text was detected. Try better lighting or hold the camera steadier.',
     });
   }
@@ -161,6 +163,7 @@ export async function extractTextFromImageBase64(params: {
 
   const routed = await runRoutedAiTask({
     taskName: 'ocr_extract',
+    scopeKey: 'ocr_extract',
     modality: 'vision',
     systemPrompt: buildOcrSystemPrompt(params.languageHint),
     userPrompt: 'Extract the visible printed text from this book page image in strict JSON.',
@@ -170,6 +173,7 @@ export async function extractTextFromImageBase64(params: {
     },
     maxOutputTokens: 2500,
     timeoutMs: OCR_TIMEOUT_MS,
+    expectJson: true,
     modelOverride: params.model,
     signal: params.signal,
   });
@@ -178,6 +182,7 @@ export async function extractTextFromImageBase64(params: {
     rawText: routed.rawText,
     model: `${routed.provider}:${routed.model}`,
     latencyMs: routed.latencyMs,
+    provider: routed.provider,
   });
 
   // Log operational telemetry only — NEVER image bytes or extracted text

@@ -8,17 +8,30 @@ import {
 } from 'react-native';
 import {
   RecordingPresets,
-  requestRecordingPermissionsAsync,
   setAudioModeAsync,
   useAudioRecorder,
 } from 'expo-audio';
-import { FilePlus2, Languages, Mic, Send, Sparkles, Square, Trash2, X } from 'lucide-react-native';
+import {
+  BookmarkPlus,
+  FilePlus2,
+  Languages,
+  Mic,
+  Send,
+  Settings,
+  Share2,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react-native';
 
 import { AppButton } from '@/components/AppButton';
 import { AppText } from '@/components/AppText';
+import { saveKnowledgeItem } from '@/data/sqlite/knowledgeRepositories';
 import { saveVoiceTranscript } from '@/data/sqlite/voiceRepositories';
-import type { LocatorType } from '@/domain/models';
+import type { BookLanguage, LocatorType } from '@/domain/models';
 import { AiProviderError } from '@/features/ai/types';
+import { ShareToRoomModal } from '@/features/rooms/ShareToRoomModal';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useTheme } from '@/theme/ThemeProvider';
 import {
@@ -28,6 +41,14 @@ import {
   readAudioAsBase64,
   validateAudioRecording,
 } from './audioCapture';
+import {
+  describeRecordingFailure,
+  ensureForegroundMicPermission,
+  openAppPermissionSettings,
+  type MicPermissionState,
+} from './micPermission';
+import { formatVoiceTranscriptForNote } from './noteOrganizer';
+import { SaveToNoteModal } from './SaveToNoteModal';
 import type {
   TranslationDirection,
   TranslationResult,
@@ -40,16 +61,16 @@ import {
   transcribeAudioWithGemini,
   translateTextWithGemini,
 } from './voiceAiService';
-import { formatVoiceTranscriptForNote } from './noteOrganizer';
-import { SaveToNoteModal } from './SaveToNoteModal';
 
 export interface VoiceComposerProps {
   bookId?: string | null;
   bookTitle?: string | null;
+  bookEdition?: string | null;
   chapterLabel?: string | null;
   locatorType?: LocatorType | null;
   locatorValue?: string | null;
-  onAskAi: (questionText: string) => void;
+  /** Optional explicit Ask AI handler — voice notes are NEVER sent automatically */
+  onAskAi?: (promptText: string) => void;
   onNotesChanged?: () => void;
   onClose?: () => void;
 }
@@ -57,6 +78,7 @@ export interface VoiceComposerProps {
 const LANGUAGE_OPTIONS: readonly { key: VoiceSpokenLanguage; label: string }[] = [
   { key: 'ur', label: 'Urdu' },
   { key: 'en', label: 'English' },
+  { key: 'ar', label: 'Arabic' },
   { key: 'auto', label: 'Auto' },
 ];
 
@@ -72,6 +94,7 @@ function getClockMs(): number {
 export function VoiceComposer({
   bookId = null,
   bookTitle = null,
+  bookEdition = null,
   chapterLabel = null,
   locatorType = null,
   locatorValue = null,
@@ -86,8 +109,14 @@ export function VoiceComposer({
   const [spokenLanguage, setSpokenLanguage] = useState<VoiceSpokenLanguage>('ur');
   const [outputScript, setOutputScript] = useState<UrduOutputScript>('urdu_script');
 
+  const [permissionState, setPermissionState] = useState<MicPermissionState | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [pendingAudio, setPendingAudio] = useState<{
+    base64: string;
+    mimeType: string;
+    durationMs: number;
+  } | null>(null);
   const [transcribing, setTranscribing] = useState(false);
   const [punctuating, setPunctuating] = useState(false);
   const [translating, setTranslating] = useState(false);
@@ -98,6 +127,8 @@ export function VoiceComposer({
   const [punctuatedText, setPunctuatedText] = useState<string | null>(null);
   const [translation, setTranslation] = useState<TranslationResult | null>(null);
   const [notePickerOpen, setNotePickerOpen] = useState(false);
+  const [shareRoomOpen, setShareRoomOpen] = useState(false);
+  const [savingVault, setSavingVault] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const startedAtRef = useRef<number>(0);
@@ -120,21 +151,71 @@ export function VoiceComposer({
     };
   }, []);
 
+  const runTranscription = async (audio: {
+    base64: string;
+    mimeType: string;
+    durationMs: number;
+  }): Promise<void> => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setTranscribing(true);
+    setErrorText(null);
+    try {
+      const result = await transcribeAudioWithGemini({
+        audioBase64: audio.base64,
+        mimeType: audio.mimeType,
+        spokenLanguage,
+        outputScript,
+        signal: controller.signal,
+      });
+
+      if (!controller.signal.aborted && abortRef.current === controller) {
+        setTranscriptResult(result);
+        setEditedText(result.rawTranscript);
+        setPendingAudio(null);
+      }
+    } catch (err: unknown) {
+      if (abortRef.current !== controller) {
+        return;
+      }
+      if (err instanceof AiProviderError && err.kind === 'cancelled') {
+        return;
+      }
+      setErrorText(
+        err instanceof Error
+          ? err.message
+          : 'Could not transcribe recording. Tap Transcribe to retry.'
+      );
+    } finally {
+      if (abortRef.current === controller) {
+        setTranscribing(false);
+      }
+    }
+  };
+
   const handleStartRecording = async (): Promise<void> => {
     setErrorText(null);
+    setSavedNotice(null);
     setTranscriptResult(null);
     setEditedText('');
     setPunctuatedText(null);
     setTranslation(null);
+    setPendingAudio(null);
 
+    let permissionGranted = false;
     try {
-      const perm = await requestRecordingPermissionsAsync();
-      if (!perm.granted) {
+      const perm = await ensureForegroundMicPermission();
+      setPermissionState(perm.state);
+      if (perm.state !== 'granted') {
         setErrorText(
-          'Microphone permission is required for push-to-talk. You can grant it in Android App Settings or type your question instead.'
+          perm.message ??
+            'Microphone access is required to record a voice note. Open App Info → Permissions → Microphone to enable it.'
         );
         return;
       }
+      permissionGranted = true;
 
       await setAudioModeAsync({
         allowsRecording: true,
@@ -152,13 +233,18 @@ export function VoiceComposer({
         const next = getClockMs() - startedAtRef.current;
         setElapsedMs(next);
         if (next >= MAX_RECORDING_DURATION_MS) {
-          void handleStopAndTranscribe();
+          void handleStopRecording();
         }
       }, 250);
-    } catch {
+    } catch (err: unknown) {
       setIsRecording(false);
       stopTimer();
-      setErrorText('Could not start microphone recording. Please check permissions and retry.');
+      // Permission IS granted — report actual recording failure instead of blaming permissions!
+      setErrorText(
+        permissionGranted
+          ? describeRecordingFailure(err)
+          : 'Could not check microphone permission. Please retry or open App Settings.'
+      );
     }
   };
 
@@ -166,6 +252,7 @@ export function VoiceComposer({
     stopTimer();
     abortRef.current?.abort();
     setTranscribing(false);
+    setPendingAudio(null);
 
     let uriToDelete = lastAudioUriRef.current;
     if (isRecording) {
@@ -183,7 +270,7 @@ export function VoiceComposer({
     setElapsedMs(0);
   };
 
-  const handleStopAndTranscribe = async (): Promise<void> => {
+  const handleStopRecording = async (): Promise<void> => {
     stopTimer();
     const durationMs = Math.max(0, getClockMs() - startedAtRef.current);
     setIsRecording(false);
@@ -210,37 +297,13 @@ export function VoiceComposer({
         return;
       }
 
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      setTranscribing(true);
-      setErrorText(null);
-
-      const result = await transcribeAudioWithGemini({
-        audioBase64: base64,
-        mimeType: validation.mimeType,
-        spokenLanguage,
-        outputScript,
-        signal: controller.signal,
-      });
-
-      if (!controller.signal.aborted) {
-        setTranscriptResult(result);
-        setEditedText(result.rawTranscript);
-      }
+      const audioPayload = { base64, mimeType: validation.mimeType, durationMs };
+      setPendingAudio(audioPayload);
+      await runTranscription(audioPayload);
     } catch (err: unknown) {
-      if (err instanceof AiProviderError && err.kind === 'cancelled') {
-        return;
-      }
-      setErrorText(
-        err instanceof Error
-          ? err.message
-          : 'Could not transcribe recording. Please retry or type your question.'
-      );
+      setErrorText(describeRecordingFailure(err));
     } finally {
-      setTranscribing(false);
-      // Privacy invariant: always delete temp raw audio immediately after transcription/error
+      // Privacy invariant: always delete temp raw audio file immediately after read/error
       await deleteTempAudioSafely(recordedUri ?? lastAudioUriRef.current);
       lastAudioUriRef.current = null;
       try {
@@ -268,14 +331,17 @@ export function VoiceComposer({
         outputScript,
         signal: controller.signal,
       });
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && abortRef.current === controller) {
         setPunctuatedText(cleaned);
       }
     } catch (err: unknown) {
+      if (abortRef.current !== controller) return;
       if (err instanceof AiProviderError && err.kind === 'cancelled') return;
       setErrorText(err instanceof Error ? err.message : 'Could not improve punctuation.');
     } finally {
-      setPunctuating(false);
+      if (abortRef.current === controller) {
+        setPunctuating(false);
+      }
     }
   };
 
@@ -295,48 +361,123 @@ export function VoiceComposer({
         direction,
         signal: controller.signal,
       });
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && abortRef.current === controller) {
         setTranslation(res);
       }
     } catch (err: unknown) {
+      if (abortRef.current !== controller) return;
       if (err instanceof AiProviderError && err.kind === 'cancelled') return;
       setErrorText(err instanceof Error ? err.message : 'Could not translate text.');
     } finally {
-      setTranslating(false);
+      if (abortRef.current === controller) {
+        setTranslating(false);
+      }
     }
   };
 
-  const handleSubmitToAi = async (): Promise<void> => {
+  const persistTranscriptSnapshot = async (): Promise<void> => {
+    if (!transcriptResult) return;
     const finalText = editedText.trim();
     if (!finalText) return;
-
-    // Persist transcript text versions privately (zero raw audio stored!)
-    if (transcriptResult) {
-      try {
-        await saveVoiceTranscript({
-          bookId,
-          locatorType,
-          locatorValue,
-          spokenLanguage: transcriptResult.spokenLanguage,
-          outputScript: transcriptResult.outputScript,
-          rawTranscript: transcriptResult.rawTranscript,
-          editedTranscript: finalText !== transcriptResult.rawTranscript ? finalText : null,
-          punctuatedTranscript: punctuatedText,
-          translatedText: translation?.translatedText ?? null,
-          translationDirection: translation?.direction ?? null,
-          asrProvider: transcriptResult.provider,
-          asrModel: transcriptResult.model,
-        });
-      } catch {
-        // Do not block sending the question if local transcript history save fails
-      }
+    try {
+      await saveVoiceTranscript({
+        bookId,
+        locatorType,
+        locatorValue,
+        spokenLanguage: transcriptResult.spokenLanguage,
+        outputScript: transcriptResult.outputScript,
+        rawTranscript: transcriptResult.rawTranscript,
+        editedTranscript: finalText !== transcriptResult.rawTranscript ? finalText : null,
+        punctuatedTranscript: punctuatedText,
+        translatedText: translation?.translatedText ?? null,
+        translationDirection: translation?.direction ?? null,
+        asrProvider: transcriptResult.provider,
+        asrModel: transcriptResult.model,
+      });
+    } catch {
+      // Do not block note/vault/room actions if transcript archive save fails
     }
+  };
 
+  const buildFormattedVoiceBody = (): string =>
+    formatVoiceTranscriptForNote({
+      bookTitle: bookEdition && bookTitle ? `${bookTitle} (${bookEdition})` : bookTitle,
+      chapterLabel,
+      locatorValue,
+      rawTranscript: transcriptResult?.rawTranscript ?? editedText.trim(),
+      editedTranscript: editedText.trim(),
+      punctuatedTranscript: punctuatedText,
+      translatedText: translation?.translatedText ?? null,
+      translationDirection: translation?.direction ?? null,
+      preservedTerms: translation?.preservedTerms,
+      ambiguityNote: translation?.ambiguityNote,
+      model: transcriptResult?.model ?? 'manual',
+    });
+
+  const handleSaveToVault = async (): Promise<void> => {
+    const text = editedText.trim();
+    if (!text || savingVault) return;
+    setSavingVault(true);
+    setSavedNotice(null);
+    setErrorText(null);
+    try {
+      await persistTranscriptSnapshot();
+      const lang: BookLanguage =
+        spokenLanguage === 'ur' ? 'ur' : spokenLanguage === 'ar' ? 'ar' : spokenLanguage === 'en' ? 'en' : 'mixed';
+      await saveKnowledgeItem({
+        sourceType: 'note',
+        bookId,
+        bookTitle,
+        chapterLabel,
+        locatorType,
+        locatorValue,
+        title:
+          bookTitle && chapterLabel
+            ? `${bookTitle} · ${chapterLabel} (Voice Note)`
+            : bookTitle
+              ? `${bookTitle} · Voice Note`
+              : 'Standalone Voice Note',
+        body: buildFormattedVoiceBody(),
+        language: lang,
+        provenanceLabel: 'VOICE NOTE',
+      });
+      setSavedNotice('Saved to Knowledge Vault.');
+    } catch (err: unknown) {
+      setErrorText(err instanceof Error ? err.message : 'Could not save voice note to Vault.');
+    } finally {
+      setSavingVault(false);
+    }
+  };
+
+  const handleExplicitAskAi = async (): Promise<void> => {
+    if (!onAskAi) return;
+    const finalText = editedText.trim();
+    if (!finalText) return;
+    await persistTranscriptSnapshot();
     onAskAi(finalText);
   };
 
-  const isUrduDisplay = spokenLanguage === 'ur' && outputScript === 'urdu_script';
-  const showScriptPicker = spokenLanguage !== 'en';
+  const isRtlDisplay =
+    (spokenLanguage === 'ur' && outputScript === 'urdu_script') || spokenLanguage === 'ar';
+  const showScriptPicker = spokenLanguage === 'ur' || spokenLanguage === 'auto';
+  const translationLabel =
+    translation?.direction === 'en_to_ur' || translation?.direction === 'to_ur'
+      ? '→ Urdu'
+      : translation?.direction === 'to_ar'
+        ? '→ Arabic'
+        : '→ English';
+  const provenanceSummary = [
+    bookTitle,
+    bookEdition,
+    chapterLabel,
+    locatorType === 'pdf_page' || locatorType === 'physical_page'
+      ? locatorValue
+        ? `Page ${locatorValue}`
+        : null
+      : locatorValue,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <View
@@ -352,14 +493,25 @@ export function VoiceComposer({
       ]}
     >
       <View style={styles.rowBetween}>
-        <View style={styles.row}>
-          <Mic size={16} color={theme.colors.accent} strokeWidth={1.75} />
-          <AppText variant="label">Voice Question</AppText>
+        <View style={{ flex: 1, gap: 2 }}>
+          <View style={styles.row}>
+            <Mic size={16} color={theme.colors.accent} strokeWidth={1.75} />
+            <AppText variant="label">Voice Notes &amp; Transcription</AppText>
+          </View>
+          {provenanceSummary ? (
+            <AppText variant="caption" tone="muted" numberOfLines={1}>
+              {provenanceSummary}
+            </AppText>
+          ) : (
+            <AppText variant="caption" tone="muted">
+              Standalone voice note (foreground recording only)
+            </AppText>
+          )}
         </View>
         {onClose ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Close voice recorder"
+            accessibilityLabel="Close Voice Notes"
             onPress={() => {
               void handleCancelRecording();
               onClose();
@@ -373,14 +525,14 @@ export function VoiceComposer({
 
       <View style={{ gap: theme.spacing.xs }}>
         <AppText variant="caption" tone="muted">
-          Spoken language
+          Recording language
         </AppText>
         <View style={styles.wrapRow}>
           {LANGUAGE_OPTIONS.map((opt) => (
             <Pressable
               key={opt.key}
               accessibilityRole="button"
-              accessibilityLabel={`Spoken language ${opt.label}`}
+              accessibilityLabel={`Recording language ${opt.label}`}
               onPress={() => setSpokenLanguage(opt.key)}
               disabled={isRecording || transcribing}
               style={[
@@ -407,7 +559,7 @@ export function VoiceComposer({
       {showScriptPicker ? (
         <View style={{ gap: theme.spacing.xs }}>
           <AppText variant="caption" tone="muted">
-            Output script preference (not a separate spoken language)
+            Urdu output script preference
           </AppText>
           <View style={styles.wrapRow}>
             {OUTPUT_SCRIPT_OPTIONS.map((opt) => (
@@ -469,7 +621,7 @@ export function VoiceComposer({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Stop recording and transcribe"
-            onPress={() => void handleStopAndTranscribe()}
+            onPress={() => void handleStopRecording()}
             style={[
               styles.inlineBtn,
               {
@@ -488,16 +640,26 @@ export function VoiceComposer({
         <View style={styles.recordingBar}>
           <ActivityIndicator size="small" color={theme.colors.accent} />
           <AppText variant="caption" tone="secondary" style={{ flex: 1 }}>
-            Transcribing with Gemini… temp audio deleted after completion.
+            Transcribing audio… temporary recording deleted right after.
           </AppText>
           <AppButton label="Cancel" variant="ghost" onPress={() => void handleCancelRecording()} />
         </View>
       ) : (
-        <AppButton
-          label={transcriptResult ? 'Record Again' : 'Hold or Tap to Record'}
-          onPress={() => void handleStartRecording()}
-          accessibilityLabel="Start push-to-talk recording"
-        />
+        <View style={styles.wrapRow}>
+          <AppButton
+            label={transcriptResult ? 'Record Again' : 'Record Voice Note'}
+            onPress={() => void handleStartRecording()}
+            accessibilityLabel="Start foreground voice note recording"
+          />
+          {pendingAudio ? (
+            <AppButton
+              label="Transcribe"
+              variant="secondary"
+              onPress={() => void runTranscription(pendingAudio)}
+              accessibilityLabel="Retry audio transcription"
+            />
+          ) : null}
+        </View>
       )}
 
       {errorText ? (
@@ -505,6 +667,30 @@ export function VoiceComposer({
           <AppText variant="caption" tone="danger">
             {errorText}
           </AppText>
+          {permissionState === 'denied' || permissionState === 'permanently_denied' ? (
+            <View style={{ marginTop: 4 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Open Android App Info permission settings"
+                onPress={() => void openAppPermissionSettings()}
+                style={[
+                  styles.actionChip,
+                  {
+                    alignSelf: 'flex-start',
+                    backgroundColor: theme.colors.surfaceSubtle,
+                    borderWidth: 1,
+                    borderColor: theme.colors.borderStrong,
+                    borderRadius: theme.radii.sm,
+                  },
+                ]}
+              >
+                <Settings size={14} color={theme.colors.accent} strokeWidth={1.75} />
+                <AppText variant="caption" tone="accent">
+                  Open App Settings
+                </AppText>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
       ) : null}
 
@@ -512,14 +698,14 @@ export function VoiceComposer({
         <View style={{ gap: theme.spacing.sm }}>
           <View style={[styles.ruleBlock, { borderStartColor: theme.colors.highlight }]}>
             <AppText variant="caption" tone="highlight">
-              AI TRANSCRIPTION — REVIEW BEFORE SENDING ({transcriptResult.model} ·{' '}
+              ORIGINAL TRANSCRIPTION ({transcriptResult.model} ·{' '}
               {(transcriptResult.latencyMs / 1000).toFixed(1)}s)
             </AppText>
             <AppText
               variant="bodySmall"
               tone="secondary"
-              language={isUrduDisplay ? 'ur' : undefined}
-              urduScript={isUrduDisplay ? urduScriptPref : undefined}
+              language={isRtlDisplay ? (spokenLanguage === 'ar' ? 'ar' : 'ur') : undefined}
+              urduScript={spokenLanguage === 'ur' ? urduScriptPref : undefined}
             >
               {transcriptResult.rawTranscript}
             </AppText>
@@ -532,13 +718,13 @@ export function VoiceComposer({
 
           <View style={{ gap: 4 }}>
             <AppText variant="caption" tone="secondary">
-              Edit before sending (original transcription above stays preserved)
+              Editable transcript (original above stays preserved)
             </AppText>
             <TextInput
               value={editedText}
               onChangeText={setEditedText}
               multiline
-              accessibilityLabel="Edit transcript before sending"
+              accessibilityLabel="Edit voice note transcript"
               style={[
                 styles.input,
                 {
@@ -546,39 +732,15 @@ export function VoiceComposer({
                   backgroundColor: theme.colors.surfaceElevated,
                   color: theme.colors.textPrimary,
                   borderRadius: theme.radii.md,
-                  textAlign: isUrduDisplay ? 'right' : 'left',
+                  textAlign: isRtlDisplay ? 'right' : 'left',
+                  writingDirection: isRtlDisplay ? 'rtl' : 'ltr',
                 },
               ]}
             />
           </View>
 
+          {/* Explicit text cleanup & translation actions (never automatic) */}
           <View style={styles.wrapRow}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Translate transcript to English or Urdu"
-              disabled={translating || !editedText.trim()}
-              onPress={() =>
-                void handleTranslate(spokenLanguage === 'en' ? 'en_to_ur' : 'ur_to_en')
-              }
-              style={[
-                styles.actionChip,
-                {
-                  backgroundColor: theme.colors.surfaceSubtle,
-                  borderRadius: theme.radii.sm,
-                  opacity: translating || !editedText.trim() ? 0.5 : 1,
-                },
-              ]}
-            >
-              <Languages size={14} color={theme.colors.textPrimary} strokeWidth={1.75} />
-              <AppText variant="caption">
-                {translating
-                  ? 'Translating…'
-                  : spokenLanguage === 'en'
-                    ? 'Translate → Urdu'
-                    : 'Translate → English'}
-              </AppText>
-            </Pressable>
-
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Improve punctuation as separate draft"
@@ -601,32 +763,70 @@ export function VoiceComposer({
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Save voice transcript to notes"
-              disabled={!editedText.trim()}
-              onPress={() => {
-                setSavedNotice(null);
-                setNotePickerOpen(true);
-              }}
+              accessibilityLabel="Translate transcript to English"
+              disabled={translating || !editedText.trim()}
+              onPress={() => void handleTranslate('to_en')}
               style={[
                 styles.actionChip,
                 {
-                  backgroundColor: theme.colors.accentSubtle,
+                  backgroundColor: theme.colors.surfaceSubtle,
                   borderRadius: theme.radii.sm,
-                  opacity: !editedText.trim() ? 0.5 : 1,
+                  opacity: translating || !editedText.trim() ? 0.5 : 1,
                 },
               ]}
             >
-              <FilePlus2 size={14} color={theme.colors.accent} strokeWidth={1.75} />
-              <AppText variant="caption" tone="accent">
-                Save to Notes
-              </AppText>
+              <Languages size={14} color={theme.colors.textPrimary} strokeWidth={1.75} />
+              <AppText variant="caption">Translate → English</AppText>
             </Pressable>
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Ask AI using reviewed transcript"
+              accessibilityLabel="Translate transcript to Urdu"
+              disabled={translating || !editedText.trim()}
+              onPress={() => void handleTranslate('to_ur')}
+              style={[
+                styles.actionChip,
+                {
+                  backgroundColor: theme.colors.surfaceSubtle,
+                  borderRadius: theme.radii.sm,
+                  opacity: translating || !editedText.trim() ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Languages size={14} color={theme.colors.textPrimary} strokeWidth={1.75} />
+              <AppText variant="caption">Translate → Urdu</AppText>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Translate transcript to Arabic"
+              disabled={translating || !editedText.trim()}
+              onPress={() => void handleTranslate('to_ar')}
+              style={[
+                styles.actionChip,
+                {
+                  backgroundColor: theme.colors.surfaceSubtle,
+                  borderRadius: theme.radii.sm,
+                  opacity: translating || !editedText.trim() ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Languages size={14} color={theme.colors.textPrimary} strokeWidth={1.75} />
+              <AppText variant="caption">Translate → Arabic</AppText>
+            </Pressable>
+          </View>
+
+          {/* Save, Share, and strictly optional Ask AI */}
+          <View style={styles.wrapRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Save voice note to Notes"
               disabled={!editedText.trim()}
-              onPress={() => void handleSubmitToAi()}
+              onPress={() => {
+                setSavedNotice(null);
+                void persistTranscriptSnapshot();
+                setNotePickerOpen(true);
+              }}
               style={[
                 styles.actionChip,
                 {
@@ -636,11 +836,79 @@ export function VoiceComposer({
                 },
               ]}
             >
-              <Send size={14} color={theme.colors.onAccent} strokeWidth={1.75} />
+              <FilePlus2 size={14} color={theme.colors.onAccent} strokeWidth={1.75} />
               <AppText variant="caption" tone="onAccent">
-                Ask AI
+                Save to Notes
               </AppText>
             </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Save voice note to Knowledge Vault"
+              disabled={!editedText.trim() || savingVault}
+              onPress={() => void handleSaveToVault()}
+              style={[
+                styles.actionChip,
+                {
+                  backgroundColor: theme.colors.accentSubtle,
+                  borderRadius: theme.radii.sm,
+                  opacity: !editedText.trim() || savingVault ? 0.5 : 1,
+                },
+              ]}
+            >
+              <BookmarkPlus size={14} color={theme.colors.accent} strokeWidth={1.75} />
+              <AppText variant="caption" tone="accent">
+                {savingVault ? 'Saving…' : 'Save to Vault'}
+              </AppText>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Share voice note with room"
+              disabled={!editedText.trim()}
+              onPress={() => {
+                setSavedNotice(null);
+                void persistTranscriptSnapshot();
+                setShareRoomOpen(true);
+              }}
+              style={[
+                styles.actionChip,
+                {
+                  backgroundColor: theme.colors.surfaceSubtle,
+                  borderWidth: 1,
+                  borderColor: theme.colors.borderStrong,
+                  borderRadius: theme.radii.sm,
+                  opacity: !editedText.trim() ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Share2 size={14} color={theme.colors.textPrimary} strokeWidth={1.75} />
+              <AppText variant="caption">Share with Room</AppText>
+            </Pressable>
+
+            {onAskAi ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Explicitly ask AI about this transcript"
+                disabled={!editedText.trim()}
+                onPress={() => void handleExplicitAskAi()}
+                style={[
+                  styles.actionChip,
+                  {
+                    backgroundColor: theme.colors.surfaceSubtle,
+                    borderWidth: 1,
+                    borderColor: theme.colors.accent,
+                    borderRadius: theme.radii.sm,
+                    opacity: !editedText.trim() ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Send size={14} color={theme.colors.accent} strokeWidth={1.75} />
+                <AppText variant="caption" tone="accent">
+                  Ask AI
+                </AppText>
+              </Pressable>
+            ) : null}
           </View>
 
           {savedNotice ? (
@@ -652,12 +920,12 @@ export function VoiceComposer({
           {punctuatedText ? (
             <View style={[styles.ruleBlock, { borderStartColor: theme.colors.borderStrong }]}>
               <AppText variant="caption" tone="secondary">
-                DERIVED PUNCTUATED DRAFT
+                PUNCTUATED DRAFT
               </AppText>
               <AppText
                 variant="bodySmall"
-                language={isUrduDisplay ? 'ur' : undefined}
-                urduScript={isUrduDisplay ? urduScriptPref : undefined}
+                language={isRtlDisplay ? (spokenLanguage === 'ar' ? 'ar' : 'ur') : undefined}
+                urduScript={spokenLanguage === 'ur' ? urduScriptPref : undefined}
               >
                 {punctuatedText}
               </AppText>
@@ -672,12 +940,22 @@ export function VoiceComposer({
           {translation ? (
             <View style={[styles.ruleBlock, { borderStartColor: theme.colors.accent }]}>
               <AppText variant="caption" tone="accent">
-                EXPLICIT TRANSLATION ({translation.direction === 'ur_to_en' ? 'UR → EN' : 'EN → UR'})
+                EXPLICIT TRANSLATION ({translationLabel})
               </AppText>
               <AppText
                 variant="bodySmall"
-                language={translation.direction === 'en_to_ur' ? 'ur' : 'en'}
-                urduScript={translation.direction === 'en_to_ur' ? urduScriptPref : undefined}
+                language={
+                  translation.direction === 'en_to_ur' || translation.direction === 'to_ur'
+                    ? 'ur'
+                    : translation.direction === 'to_ar'
+                      ? 'ar'
+                      : 'en'
+                }
+                urduScript={
+                  translation.direction === 'en_to_ur' || translation.direction === 'to_ur'
+                    ? urduScriptPref
+                    : undefined
+                }
               >
                 {translation.translatedText}
               </AppText>
@@ -697,38 +975,26 @@ export function VoiceComposer({
       ) : null}
 
       <AppText variant="caption" tone="muted">
-        Privacy: audio stays temporary only for transcription and is deleted immediately after or on
-        cancel. Raw audio is never saved or logged.
+        Privacy: foreground microphone only — audio is temporary for transcription and deleted
+        immediately after or on cancel. Transcripts stay on your device unless you choose Share.
       </AppText>
 
       {notePickerOpen && transcriptResult ? (
         <SaveToNoteModal
           visible
           currentBookId={bookId}
-          currentBookTitle={bookTitle ?? 'اقرأ Reading'}
+          currentBookTitle={bookTitle ?? 'اقرأ Voice Note'}
           locatorType={locatorType}
           locatorValue={locatorValue}
           chapterLabel={chapterLabel}
           defaultNewTitle={
             bookTitle && chapterLabel
-              ? `${bookTitle} · ${chapterLabel}`
+              ? `${bookTitle} · ${chapterLabel} (Voice Note)`
               : bookTitle
                 ? `${bookTitle} · Voice Note`
                 : 'Voice Note'
           }
-          formattedAddition={formatVoiceTranscriptForNote({
-            bookTitle,
-            chapterLabel,
-            locatorValue,
-            rawTranscript: transcriptResult.rawTranscript,
-            editedTranscript: editedText,
-            punctuatedTranscript: punctuatedText,
-            translatedText: translation?.translatedText ?? null,
-            translationDirection: translation?.direction ?? null,
-            preservedTerms: translation?.preservedTerms,
-            ambiguityNote: translation?.ambiguityNote,
-            model: transcriptResult.model,
-          })}
+          formattedAddition={buildFormattedVoiceBody()}
           onClose={() => setNotePickerOpen(false)}
           onSaved={(msg, updatedCurrentBook) => {
             setSavedNotice(msg);
@@ -736,6 +1002,35 @@ export function VoiceComposer({
               onNotesChanged?.();
             }
           }}
+        />
+      ) : null}
+
+      {shareRoomOpen && transcriptResult ? (
+        <ShareToRoomModal
+          visible
+          itemType="note"
+          title={
+            bookTitle && chapterLabel
+              ? `${bookTitle} · ${chapterLabel} (Voice Note)`
+              : 'Voice Note'
+          }
+          body={buildFormattedVoiceBody()}
+          bookTitle={bookTitle}
+          chapterLabel={chapterLabel}
+          locatorType={locatorType}
+          locatorValue={locatorValue}
+          language={
+            spokenLanguage === 'ur'
+              ? 'ur'
+              : spokenLanguage === 'ar'
+                ? 'ar'
+                : spokenLanguage === 'en'
+                  ? 'en'
+                  : 'mixed'
+          }
+          provenanceLabel="VOICE NOTE"
+          onClose={() => setShareRoomOpen(false)}
+          onShared={(msg) => setSavedNotice(msg)}
         />
       ) : null}
     </View>

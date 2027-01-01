@@ -125,9 +125,10 @@ describe('Phase 7 — Data export, local deletion, and remote deletion boundary'
     expect(res.deletedKeys).toBe(2);
   });
 
-  it('signs out cleanly without wiping local SQLite data or API keys', async () => {
+  it('signs out cleanly clearing only the ephemeral AI cache while preserving user data and API keys', async () => {
     await signOutAccountOnly();
-    expect(mockRunAsync).not.toHaveBeenCalled();
+    expect(mockRunAsync).toHaveBeenCalledTimes(1);
+    expect(mockRunAsync).toHaveBeenCalledWith('DELETE FROM ai_response_cache;');
     expect(aiKeyStore.deleteKey).not.toHaveBeenCalled();
   });
 });

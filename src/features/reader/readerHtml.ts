@@ -444,13 +444,16 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
 <html>
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=4.0, user-scalable=yes" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; img-src blob: data:;" />
   <style>
     * { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
       background: ${colors.background};
       color: ${colors.text};
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -461,21 +464,33 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
       color: ${colors.muted};
       font-size: 14px;
     }
+    /* Single dedicated scroll & pan surface: never uses flexbox justify-content centering
+       which clips left-side overflow past x=0 on Android WebView when zoomed in. */
+    #pdf-scroll-container {
+      width: 100%;
+      height: 100%;
+      overflow: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior: contain;
+      touch-action: pan-x pan-y;
+    }
     #page-wrap {
-      display: flex;
-      justify-content: center;
+      display: block;
+      width: max-content;
+      min-width: 100%;
       padding: 12px 8px 96px 8px;
     }
     #page-surface {
       position: relative;
+      margin: 0 auto;
       background: #FFFFFF;
       border: 1px solid ${colors.border};
-      overflow: hidden;
+      transform-origin: top left;
+      will-change: transform;
     }
     canvas {
       display: block;
-      width: 100%;
-      height: auto;
+      pointer-events: none;
     }
     .textLayer {
       position: absolute;
@@ -484,6 +499,12 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
       line-height: 1.0;
       opacity: 1;
       text-size-adjust: none;
+      -webkit-text-size-adjust: none;
+      user-select: text;
+      -webkit-user-select: text;
+      -webkit-touch-callout: default;
+      pointer-events: auto;
+      touch-action: pan-x pan-y;
     }
     .textLayer span {
       position: absolute;
@@ -491,6 +512,9 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
       white-space: pre;
       cursor: text;
       transform-origin: 0% 0%;
+      user-select: text;
+      -webkit-user-select: text;
+      -webkit-touch-callout: default;
     }
     .textLayer mark.iqra-pdf-hl {
       color: transparent;
@@ -507,11 +531,13 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
   </style>
 </head>
 <body>
-  <div id="status">Preparing offline PDF reader…</div>
-  <div id="page-wrap" style="display:none;">
-    <div id="page-surface">
-      <canvas id="pdf-canvas"></canvas>
-      <div id="text-layer" class="textLayer"></div>
+  <div id="pdf-scroll-container">
+    <div id="status">Preparing offline PDF reader…</div>
+    <div id="page-wrap" style="display:none;">
+      <div id="page-surface">
+        <canvas id="pdf-canvas"></canvas>
+        <div id="text-layer" class="textLayer"></div>
+      </div>
     </div>
   </div>
   <script>
@@ -523,11 +549,22 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
       var base64Chunks = [];
       var renderSeq = 0;
       var allHighlights = {};
+      var measureCanvas = document.createElement('canvas');
+      var measureCtx = measureCanvas.getContext ? measureCanvas.getContext('2d') : null;
       var hlColors = {
         brass: ${JSON.stringify(colors.highlightBrass)},
         emerald: ${JSON.stringify(colors.highlightEmerald)},
         neutral: ${JSON.stringify(colors.highlightNeutral)}
       };
+      var pinchStartDist = 0;
+      var pinchStartZoom = 1.0;
+      var pinchCurrentRatio = 1.0;
+      var pinchMidX = 0;
+      var pinchMidY = 0;
+      var pinchContentX = 0;
+      var pinchContentY = 0;
+      var isPinching = false;
+      var resizeTimer = null;
 
       function normalizeWhitespace(s) {
         return String(s || '').replace(/\s+/g, ' ').trim();
@@ -636,8 +673,23 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
         return bytes;
       }
 
-      function renderPage(num) {
+      function renderPage(num, opts) {
         if (!pdfDoc) return;
+        var preserveScroll = Boolean(opts && opts.preserveScroll);
+        var scroller = document.getElementById('pdf-scroll-container');
+        var prevRatioX = 0;
+        var prevRatioY = 0;
+        var anchorVx = opts && typeof opts.anchorViewportX === 'number' ? opts.anchorViewportX : null;
+        var anchorVy = opts && typeof opts.anchorViewportY === 'number' ? opts.anchorViewportY : null;
+        if (preserveScroll && scroller && scroller.scrollWidth > 0 && scroller.scrollHeight > 0) {
+          prevRatioX = opts && typeof opts.anchorRatioX === 'number'
+            ? opts.anchorRatioX
+            : scroller.scrollLeft / scroller.scrollWidth;
+          prevRatioY = opts && typeof opts.anchorRatioY === 'number'
+            ? opts.anchorRatioY
+            : scroller.scrollTop / scroller.scrollHeight;
+        }
+
         var mySeq = ++renderSeq;
         if (activeRenderTask && activeRenderTask.cancel) {
           try { activeRenderTask.cancel(); } catch (e) {}
@@ -648,7 +700,8 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
 
         pdfDoc.getPage(clamped).then(function (page) {
           if (mySeq !== renderSeq) return;
-          var containerWidth = Math.max(280, window.innerWidth - 16);
+          var baseWidth = scroller ? scroller.clientWidth : window.innerWidth;
+          var containerWidth = Math.max(280, (baseWidth || window.innerWidth) - 16);
           var unscaled = page.getViewport({ scale: 1 });
           var fitScale = (containerWidth / unscaled.width) * zoomScale;
           var dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -659,21 +712,49 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
           var textLayerDiv = document.getElementById('text-layer');
           var ctx = canvas.getContext('2d');
 
-          canvas.width = Math.floor(viewport.width * dpr);
-          canvas.height = Math.floor(viewport.height * dpr);
-          canvas.style.width = Math.floor(viewport.width) + 'px';
-          canvas.style.height = Math.floor(viewport.height) + 'px';
-          surface.style.width = Math.floor(viewport.width) + 'px';
-          surface.style.height = Math.floor(viewport.height) + 'px';
+          var cssW = Math.floor(viewport.width);
+          var cssH = Math.floor(viewport.height);
+          canvas.width = Math.floor(cssW * dpr);
+          canvas.height = Math.floor(cssH * dpr);
+          canvas.style.width = cssW + 'px';
+          canvas.style.height = cssH + 'px';
+          surface.style.width = cssW + 'px';
+          surface.style.height = cssH + 'px';
+          surface.style.transform = '';
+          surface.style.transformOrigin = 'top left';
+          textLayerDiv.style.width = cssW + 'px';
+          textLayerDiv.style.height = cssH + 'px';
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
           document.getElementById('status').style.display = 'none';
-          document.getElementById('page-wrap').style.display = 'flex';
+          document.getElementById('page-wrap').style.display = 'block';
+
+          function restoreScrollAfterLayout() {
+            if (!scroller || mySeq !== renderSeq) return;
+            var apply = function () {
+              if (!scroller || mySeq !== renderSeq) return;
+              if (zoomScale <= 1.02) {
+                scroller.scrollLeft = 0;
+                if (!preserveScroll) scroller.scrollTop = 0;
+              } else if (preserveScroll) {
+                var targetLeft = Math.round(prevRatioX * scroller.scrollWidth - (anchorVx !== null ? anchorVx : 0));
+                var targetTop = Math.round(prevRatioY * scroller.scrollHeight - (anchorVy !== null ? anchorVy : 0));
+                scroller.scrollLeft = Math.max(0, targetLeft);
+                scroller.scrollTop = Math.max(0, targetTop);
+              }
+            };
+            if (typeof window.requestAnimationFrame === 'function') {
+              window.requestAnimationFrame(apply);
+            } else {
+              apply();
+            }
+          }
 
           activeRenderTask = page.render({ canvasContext: ctx, viewport: viewport });
           return activeRenderTask.promise.then(function () {
             activeRenderTask = null;
             if (mySeq !== renderSeq) return;
+            restoreScrollAfterLayout();
             textLayerDiv.innerHTML = '';
             return page.getTextContent().then(function (textContent) {
               if (mySeq !== renderSeq) return;
@@ -687,15 +768,37 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
                 var item = items[i];
                 if (!item.str) continue;
                 var tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
-                var fontSize = Math.hypot(tx[2], tx[3]);
+                var fontSize = Math.max(1, Math.hypot(tx[2], tx[3]));
                 var span = document.createElement('span');
+                var fontFam = item.fontName || 'sans-serif';
+                var isRtl = item.dir === 'rtl';
                 span.textContent = item.str;
                 span.style.left = tx[4] + 'px';
                 span.style.top = (tx[5] - fontSize) + 'px';
                 span.style.fontSize = fontSize + 'px';
-                span.style.fontFamily = item.fontName || 'sans-serif';
-                if (item.dir === 'rtl') {
+                span.style.fontFamily = fontFam;
+                span.style.height = (fontSize * 1.15) + 'px';
+                if (isRtl) {
                   span.dir = 'rtl';
+                  // Anchor RTL horizontal scaling from the right edge so glyphs & selection handles stay aligned
+                  span.style.transformOrigin = '100% 0%';
+                } else {
+                  span.style.transformOrigin = '0% 0%';
+                }
+                // Align invisible text box width accurately with rendered PDF glyph width
+                // across both narrow phones and wide portrait/landscape tablets.
+                if (measureCtx && typeof item.width === 'number' && item.width > 0) {
+                  try {
+                    measureCtx.font = fontSize + 'px ' + fontFam;
+                    var measured = measureCtx.measureText(item.str).width;
+                    var targetW = item.width * fitScale;
+                    if (measured > 0.5 && targetW > 0.5) {
+                      var scaleX = targetW / measured;
+                      if (scaleX >= 0.4 && scaleX <= 2.5 && Math.abs(scaleX - 1) > 0.03) {
+                        span.style.transform = 'scaleX(' + scaleX.toFixed(4) + ')';
+                      }
+                    }
+                  } catch (e) {}
                 }
                 frag.appendChild(span);
               }
@@ -712,6 +815,83 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
         });
       }
 
+      // Single cohesive two-finger pinch-to-zoom handler; 1-finger pan and long-press
+      // text selection stay 100% native inside #pdf-scroll-container.
+      function touchDist(t0, t1) {
+        var dx = t0.clientX - t1.clientX;
+        var dy = t0.clientY - t1.clientY;
+        return Math.hypot(dx, dy);
+      }
+
+      var scrollerEl = document.getElementById('pdf-scroll-container');
+      var surfaceEl = document.getElementById('page-surface');
+      if (scrollerEl && surfaceEl) {
+        scrollerEl.addEventListener('touchstart', function (e) {
+          if (e.touches && e.touches.length === 2) {
+            isPinching = true;
+            pinchStartDist = touchDist(e.touches[0], e.touches[1]);
+            pinchStartZoom = zoomScale;
+            pinchCurrentRatio = 1.0;
+            var rect = scrollerEl.getBoundingClientRect ? scrollerEl.getBoundingClientRect() : { left: 0, top: 0 };
+            pinchMidX = ((e.touches[0].clientX + e.touches[1].clientX) / 2) - rect.left;
+            pinchMidY = ((e.touches[0].clientY + e.touches[1].clientY) / 2) - rect.top;
+            pinchContentX = scrollerEl.scrollLeft + pinchMidX;
+            pinchContentY = scrollerEl.scrollTop + pinchMidY;
+            var surfRect = surfaceEl.getBoundingClientRect ? surfaceEl.getBoundingClientRect() : rect;
+            var originX = Math.max(0, ((e.touches[0].clientX + e.touches[1].clientX) / 2) - surfRect.left);
+            var originY = Math.max(0, ((e.touches[0].clientY + e.touches[1].clientY) / 2) - surfRect.top);
+            surfaceEl.style.transformOrigin = Math.round(originX) + 'px ' + Math.round(originY) + 'px';
+          }
+        }, { passive: true });
+
+        scrollerEl.addEventListener('touchmove', function (e) {
+          if (!isPinching || !e.touches || e.touches.length !== 2 || pinchStartDist < 10) return;
+          e.preventDefault();
+          var dist = touchDist(e.touches[0], e.touches[1]);
+          var nextZoom = Math.max(0.75, Math.min(3.0, pinchStartZoom * (dist / pinchStartDist)));
+          pinchCurrentRatio = nextZoom / zoomScale;
+          surfaceEl.style.transform = 'scale(' + pinchCurrentRatio.toFixed(3) + ')';
+        }, { passive: false });
+
+        function endPinch() {
+          if (!isPinching) return;
+          isPinching = false;
+          var committed = Math.max(0.75, Math.min(3.0, Math.round(zoomScale * pinchCurrentRatio * 20) / 20));
+          if (committed <= 1.03 && committed >= 0.97) {
+            committed = 1.0;
+          }
+          var anchorRatioX = scrollerEl.scrollWidth > 0 ? pinchContentX / scrollerEl.scrollWidth : 0;
+          var anchorRatioY = scrollerEl.scrollHeight > 0 ? pinchContentY / scrollerEl.scrollHeight : 0;
+          var vx = pinchMidX;
+          var vy = pinchMidY;
+          pinchStartDist = 0;
+          pinchCurrentRatio = 1.0;
+          surfaceEl.style.transform = '';
+          surfaceEl.style.transformOrigin = 'top left';
+          if (Math.abs(committed - zoomScale) >= 0.02) {
+            zoomScale = committed;
+            post({ type: 'zoomChanged', zoom: zoomScale });
+            renderPage(currentPage, {
+              preserveScroll: true,
+              anchorRatioX: anchorRatioX,
+              anchorRatioY: anchorRatioY,
+              anchorViewportX: vx,
+              anchorViewportY: vy,
+            });
+          }
+        }
+        scrollerEl.addEventListener('touchend', endPinch, { passive: true });
+        scrollerEl.addEventListener('touchcancel', endPinch, { passive: true });
+      }
+
+      window.addEventListener('resize', function () {
+        if (!pdfDoc || isPinching) return;
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(function () {
+          renderPage(currentPage, { preserveScroll: true });
+        }, 180);
+      });
+
       window.__IQRA_PDF__ = {
         appendChunk: function (chunk) {
           base64Chunks.push(chunk);
@@ -727,7 +907,7 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
             loadingTask.promise.then(function (doc) {
               pdfDoc = doc;
               post({ type: 'loaded', numPages: doc.numPages });
-              renderPage(initialPage || 1);
+              renderPage(initialPage || 1, { preserveScroll: false });
             }).catch(function (err) {
               var msg = err && err.message ? err.message : 'Invalid or encrypted PDF file.';
               setStatus(msg);
@@ -740,11 +920,11 @@ export function buildOfflinePdfShellHtml(paperTheme: ReaderPaperTheme): string {
           }
         },
         goToPage: function (num) {
-          renderPage(num);
+          renderPage(num, { preserveScroll: false });
         },
         setZoom: function (scale) {
           zoomScale = Math.max(0.75, Math.min(3.0, scale));
-          renderPage(currentPage);
+          renderPage(currentPage, { preserveScroll: true });
         },
         setTheme: function (bg, text, muted, border, hBrass, hEmerald, hNeutral) {
           document.documentElement.style.background = bg;

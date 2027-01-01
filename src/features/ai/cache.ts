@@ -28,24 +28,47 @@ function hashStringDeterministic(input: string): string {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+function encodeKeyField(value: string | null | undefined): string {
+  const clean = value ?? '';
+  return `${clean.length}:${clean}`;
+}
+
+function normalizeContextSnippet(value: string | null | undefined): string {
+  if (!value) return '';
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+export const DEFAULT_CACHE_OWNER_ID = 'local-guest';
+
 export function buildExplanationCacheKey(params: {
+  ownerId?: string;
   context: AiSourceContext;
   language: AiTargetLanguage;
   detail: AiDetailLevel;
   model: string;
   promptVersion?: string;
 }): string {
-  const normalizedSelection = params.context.selectedText.replace(/\s+/g, ' ').trim();
+  const ownerId = (params.ownerId ?? '').trim() || DEFAULT_CACHE_OWNER_ID;
+  const normalizedSelection = normalizeContextSnippet(params.context.selectedText);
+  const normalizedBefore = normalizeContextSnippet(params.context.beforeText);
+  const normalizedAfter = normalizeContextSnippet(params.context.afterText);
+  const chapterLabel = normalizeContextSnippet(params.context.chapterLabel);
+
+  // Length-prefixed encoding prevents delimiter collision across fields containing '|'
   const payload = [
-    params.promptVersion ?? PROMPT_VERSION,
-    params.model,
-    params.language,
-    params.detail,
-    params.context.bookId,
-    params.context.bookEdition ?? '',
-    params.context.locatorType,
-    params.context.locatorValue,
-    normalizedSelection,
+    encodeKeyField(ownerId),
+    encodeKeyField(params.promptVersion ?? PROMPT_VERSION),
+    encodeKeyField(params.model),
+    encodeKeyField(params.language),
+    encodeKeyField(params.detail),
+    encodeKeyField(params.context.bookId),
+    encodeKeyField(params.context.bookEdition ?? ''),
+    encodeKeyField(chapterLabel),
+    encodeKeyField(params.context.locatorType),
+    encodeKeyField(params.context.locatorValue),
+    encodeKeyField(normalizedSelection),
+    encodeKeyField(normalizedBefore),
+    encodeKeyField(normalizedAfter),
   ].join('|');
 
   return `exp_${hashStringDeterministic(payload)}_${normalizedSelection.length}`;
@@ -53,6 +76,8 @@ export function buildExplanationCacheKey(params: {
 
 export interface CacheEntry {
   cacheKey: string;
+  /** Account/guest owner that generated this cached explanation (never cross-shared). */
+  ownerId?: string;
   provider: AiProviderId;
   model: string;
   promptVersion: string;
@@ -64,9 +89,10 @@ export interface CacheEntry {
 }
 
 export interface ExplanationCacheStore {
-  get(cacheKey: string): Promise<CacheEntry | null>;
+  get(cacheKey: string, ownerId?: string): Promise<CacheEntry | null>;
   set(entry: CacheEntry): Promise<void>;
   clear(): Promise<void>;
+  clearForOwner?(ownerId: string): Promise<void>;
 }
 
 export function isCacheEntryFresh(entry: CacheEntry, nowMs: number = Date.now()): boolean {

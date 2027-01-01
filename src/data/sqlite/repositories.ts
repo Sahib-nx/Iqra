@@ -152,7 +152,11 @@ export async function listBooks(
 ): Promise<BookWithProgress[]> {
   const db = dbOverride ?? (await getDatabase());
   const params: (string | number)[] = [GUEST_USER_ID, GUEST_USER_ID];
-  const conditions: string[] = ['b.owner_id = ?', 'b.deleted_at IS NULL'];
+  const conditions: string[] = [
+    'b.owner_id = ?',
+    'b.deleted_at IS NULL',
+    "b.source_type != 'room_shared'",
+  ];
 
   if (filter?.shelf === 'physical') {
     conditions.push("b.format = 'physical'");
@@ -186,6 +190,90 @@ export async function getBookById(
     [GUEST_USER_ID, bookId, GUEST_USER_ID]
   );
   return row ? mapBookJoinedRow(row) : null;
+}
+
+/**
+ * Registers or refreshes an isolated reader record (`source_type = 'room_shared'`)
+ * for opening a creator's shared book directly inside the existing Reader screen.
+ * Keeps personal reading progress/notes/bookmarks private and NEVER touches personal Library books.
+ */
+export async function upsertSharedRoomReaderBook(input: {
+  roomId: string;
+  title: string;
+  author: string;
+  edition?: string | null;
+  format: 'pdf' | 'epub';
+  language: BookLanguage;
+  totalPages?: number | null;
+  localUri: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  checksum?: string | null;
+}): Promise<string> {
+  const db = await getDatabase();
+  const id = `room-shared:${input.roomId}`;
+  const fileId = `room-shared-file:${input.roomId}`;
+  const now = nowIso();
+
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT INTO books (
+         id, owner_id, title, author, language, format, shelf, edition, total_pages,
+         source_type, deleted_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'seerah', ?, ?, 'room_shared', NULL, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         title = excluded.title,
+         author = excluded.author,
+         language = excluded.language,
+         format = excluded.format,
+         edition = excluded.edition,
+         total_pages = excluded.total_pages,
+         deleted_at = NULL,
+         updated_at = excluded.updated_at;`,
+      [
+        id,
+        GUEST_USER_ID,
+        input.title.trim(),
+        input.author.trim(),
+        input.language,
+        input.format,
+        input.edition ?? null,
+        input.totalPages ?? null,
+        now,
+        now,
+      ]
+    );
+
+    await db.runAsync(
+      `INSERT INTO book_files (
+         id, book_id, owner_id, storage_mode, local_uri, file_name, mime_type,
+         size_bytes, checksum, status, created_at, updated_at
+       ) VALUES (?, ?, ?, 'local', ?, ?, ?, ?, ?, 'ready', ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         local_uri = excluded.local_uri,
+         file_name = excluded.file_name,
+         mime_type = excluded.mime_type,
+         size_bytes = excluded.size_bytes,
+         checksum = excluded.checksum,
+         status = 'ready',
+         updated_at = excluded.updated_at;`,
+      [
+        fileId,
+        id,
+        GUEST_USER_ID,
+        input.localUri,
+        input.fileName,
+        input.mimeType,
+        input.sizeBytes,
+        input.checksum ?? null,
+        now,
+        now,
+      ]
+    );
+  });
+
+  return id;
 }
 
 export async function getMostRecentBook(

@@ -21,6 +21,8 @@ export interface ProviderGenerateInput {
   timeoutMs: number;
   inlineMedia?: InlineMediaPart;
   enableStreaming?: boolean;
+  /** Default true for structured JSON tasks; set false for plain-text chat responses */
+  expectJson?: boolean;
   signal?: AbortSignal;
   onPhase?: (phase: StreamPhase) => void;
   onFirstToken?: (ttftMs: number) => void;
@@ -41,6 +43,7 @@ interface GeminiResponsePayload {
       parts?: { text?: string }[];
     };
   }[];
+  promptFeedback?: { blockReason?: string };
   error?: { message?: string };
 }
 
@@ -70,9 +73,10 @@ export async function generateWithGemini(
     : `${GEMINI_API_BASE}/${modelId}:generateContent`;
 
   const isFlashLite = input.model.includes('flash-lite');
+  const expectJson = input.expectJson !== false;
   const generationConfig: Record<string, unknown> = {
     maxOutputTokens: input.maxOutputTokens,
-    responseMimeType: 'application/json',
+    ...(expectJson ? { responseMimeType: 'application/json' } : {}),
     thinkingConfig: {
       // gemini-3.5-flash-lite defaults to fast MINIMAL; gemini-3.8-flash uses LOW.
       thinkingLevel: isFlashLite ? 'MINIMAL' : 'LOW',
@@ -108,7 +112,10 @@ export async function generateWithGemini(
 
   let accumulatedStreamText = '';
   let lastFinishReason: string | undefined;
+  let blockReason: string | undefined;
   let firstTokenRecorded = false;
+  let recordedTtftMs: number | null = null;
+  const firstTokenTimeoutMs = Math.min(18_000, input.timeoutMs);
 
   const res = useStreaming
     ? await executeXhrRequest('gemini', {
@@ -121,11 +128,15 @@ export async function generateWithGemini(
         },
         body,
         timeoutMs: input.timeoutMs,
+        firstTokenTimeoutMs,
         signal: input.signal,
         onSseDataLine: (line) => {
           try {
             const chunk = JSON.parse(line) as GeminiResponsePayload;
             const delta = extractGeminiText(chunk);
+            if (chunk.promptFeedback?.blockReason) {
+              blockReason = chunk.promptFeedback.blockReason;
+            }
             if (chunk.candidates?.[0]?.finishReason) {
               lastFinishReason = chunk.candidates[0].finishReason;
             }
@@ -133,13 +144,18 @@ export async function generateWithGemini(
               accumulatedStreamText += delta;
               if (!firstTokenRecorded) {
                 firstTokenRecorded = true;
+                recordedTtftMs = Math.max(0, Date.now() - startMs);
                 input.onPhase?.('receiving');
-                input.onFirstToken?.(Math.max(0, Date.now() - startMs));
+                input.onFirstToken?.(recordedTtftMs);
               }
               input.onStreamDelta?.(delta, accumulatedStreamText.length);
+              // Clear firstTokenTimer ONLY when actual answer text arrives
+              return true;
             }
+            return false;
           } catch {
             // Ignore incomplete SSE frames until stream finalizes
+            return false;
           }
         },
       })
@@ -168,7 +184,9 @@ export async function generateWithGemini(
   input.onPhase?.('validating');
 
   let finalText = accumulatedStreamText;
-  if (!res.streamed || !finalText.trim()) {
+  // Never attempt JSON.parse() on raw SSE (`text/event-stream`) text when a stream
+  // ended without text content (e.g., MAX_TOKENS or safety block).
+  if (!res.streamed) {
     let payload: GeminiResponsePayload;
     try {
       payload = JSON.parse(res.rawText) as GeminiResponsePayload;
@@ -179,6 +197,7 @@ export async function generateWithGemini(
         message: 'Gemini returned an unreadable response. Please retry.',
       });
     }
+    blockReason = payload.promptFeedback?.blockReason ?? blockReason;
     lastFinishReason = payload.candidates?.[0]?.finishReason ?? lastFinishReason;
     finalText = extractGeminiText(payload);
   }
@@ -188,13 +207,18 @@ export async function generateWithGemini(
       kind: 'malformed_output',
       provider: 'gemini',
       message:
-        lastFinishReason === 'MAX_TOKENS'
-          ? 'Gemini ran out of output space before finishing. Tap Retry or choose Shorter.'
-          : 'Gemini returned an empty response. Please retry.',
+        blockReason || lastFinishReason === 'SAFETY' || lastFinishReason === 'RECITATION'
+          ? 'Gemini withheld this response due to provider safety or recitation filters. Try rephrasing or selecting a shorter passage.'
+          : lastFinishReason === 'MAX_TOKENS'
+            ? 'Gemini ran out of output space before finishing. Tap Retry or choose Shorter.'
+            : 'Gemini returned an empty response. Please retry.',
     });
   }
 
-  if (lastFinishReason === 'MAX_TOKENS' && !finalText.trim().endsWith('}')) {
+  if (
+    lastFinishReason === 'MAX_TOKENS' &&
+    (!expectJson || !finalText.trim().endsWith('}'))
+  ) {
     throw new AiProviderError({
       kind: 'malformed_output',
       provider: 'gemini',
@@ -205,13 +229,14 @@ export async function generateWithGemini(
 
   const elapsedMs = Math.max(0, Date.now() - startMs);
   if (!firstTokenRecorded) {
+    recordedTtftMs = elapsedMs;
     input.onFirstToken?.(elapsedMs);
   }
 
   return {
     rawText: finalText,
     model: input.model,
-    timeToFirstTokenMs: firstTokenRecorded ? elapsedMs : elapsedMs,
+    timeToFirstTokenMs: recordedTtftMs ?? elapsedMs,
     streamed: res.streamed && accumulatedStreamText.length > 0,
   };
 }

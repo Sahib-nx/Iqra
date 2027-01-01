@@ -9,8 +9,11 @@ export interface HttpStreamRequest {
   headers: Record<string, string>;
   body?: string;
   timeoutMs: number;
+  /** Optional tighter timeout before any bytes/SSE data arrive on slow/stalled streams */
+  firstTokenTimeoutMs?: number;
   signal?: AbortSignal;
-  onSseDataLine?: (data: string) => void;
+  /** Return true when actual answer content (not reasoning/keep-alive) arrived to clear firstTokenTimer */
+  onSseDataLine?: (data: string) => boolean | void;
 }
 
 export interface HttpStreamResponse {
@@ -103,7 +106,7 @@ export function mapHttpStatusToError(params: {
 
   if (status === 404) {
     return new AiProviderError({
-      kind: 'invalid_request',
+      kind: 'provider_unavailable',
       provider,
       statusCode: status,
       message: sanitizeErrorMessage(
@@ -247,8 +250,13 @@ export function executeXhrRequest(
     let lineBuffer = '';
     let streamed = false;
 
+    let receivedAnyData = false;
+
     const cleanup = (): void => {
       clearTimeout(timer);
+      if (firstTokenTimer) {
+        clearTimeout(firstTokenTimer);
+      }
       req.signal?.removeEventListener('abort', onAbort);
     };
 
@@ -274,19 +282,40 @@ export function executeXhrRequest(
       );
     };
 
+    const firstTokenTimer =
+      req.firstTokenTimeoutMs && req.firstTokenTimeoutMs < req.timeoutMs
+        ? setTimeout(() => {
+            if (receivedAnyData) return;
+            // Settle as `timeout` BEFORE calling xhr.abort(), because xhr.abort()
+            // synchronously fires onabort and would otherwise misreport it as `cancelled`.
+            fail(
+              new AiProviderError({
+                kind: 'timeout',
+                provider,
+                message: `The ${provider === 'gemini' ? 'Gemini' : 'NVIDIA'} model did not start responding within ${Math.round(req.firstTokenTimeoutMs! / 1000)}s. Tap Retry.`,
+              })
+            );
+            try {
+              xhr.abort();
+            } catch {
+              // Ignore abort race
+            }
+          }, req.firstTokenTimeoutMs)
+        : null;
+
     const timer = setTimeout(() => {
+      fail(
+        new AiProviderError({
+          kind: 'timeout',
+          provider,
+          message: `The ${provider === 'gemini' ? 'Gemini' : 'NVIDIA'} request timed out after ${Math.round(req.timeoutMs / 1000)}s.`,
+        })
+      );
       try {
         xhr.abort();
       } catch {
         // Ignore abort race
       }
-      fail(
-        new AiProviderError({
-          kind: 'timeout',
-          provider,
-          message: `The ${provider === 'gemini' ? 'Gemini' : 'NVIDIA'} request timed out.`,
-        })
-      );
     }, req.timeoutMs);
 
     req.signal?.addEventListener('abort', onAbort);
@@ -305,6 +334,16 @@ export function executeXhrRequest(
         streamed = true;
       }
 
+      const dispatchData = (data: string): void => {
+        const gotContent = req.onSseDataLine!(data);
+        if (gotContent === true && !receivedAnyData) {
+          receivedAnyData = true;
+          if (firstTokenTimer) {
+            clearTimeout(firstTokenTimer);
+          }
+        }
+      };
+
       let newlineIdx = lineBuffer.indexOf('\n');
       while (newlineIdx !== -1) {
         const line = lineBuffer.slice(0, newlineIdx).replace(/\r$/, '').trim();
@@ -312,7 +351,7 @@ export function executeXhrRequest(
         if (line.startsWith('data:')) {
           const data = line.slice(5).trim();
           if (data && data !== '[DONE]') {
-            req.onSseDataLine(data);
+            dispatchData(data);
           }
         }
         newlineIdx = lineBuffer.indexOf('\n');
@@ -322,7 +361,7 @@ export function executeXhrRequest(
         const data = lineBuffer.trim().slice(5).trim();
         lineBuffer = '';
         if (data && data !== '[DONE]') {
-          req.onSseDataLine(data);
+          dispatchData(data);
         }
       }
     };

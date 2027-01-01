@@ -121,12 +121,17 @@ export interface AiUserSettings {
   defaultLanguage: AiTargetLanguage;
 }
 
+export type ConversationMode = 'temporary_selection' | 'ocr_persistent';
+
 export interface AiConversationRecord {
   id: string;
   ownerId: string;
   bookId: string | null;
+  mode: ConversationMode;
   title: string;
   contextSummary: string;
+  lastPageLabel: string | null;
+  lastLocatorValue: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -140,6 +145,10 @@ export interface AiMessageRecord {
   provider: AiProviderId | null;
   model: string | null;
   taskType: AiTaskType;
+  /** Per-message source reference — never duplicates full-page OCR text */
+  pageLabel: string | null;
+  locatorValue: string | null;
+  sourceExcerpt: string | null;
   createdAt: string;
 }
 

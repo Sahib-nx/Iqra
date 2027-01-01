@@ -1,5 +1,5 @@
 import { createAiRouter } from '@/features/ai/router';
-import { modelSupportsModality } from '@/features/ai/modelRegistry';
+import { getModelsForProvider, modelSupportsModality } from '@/features/ai/modelRegistry';
 import { AiProviderError, type AiProviderId, type AiUserSettings } from '@/features/ai/types';
 import { translateTextWithGemini, improvePunctuationWithGemini, transcribeAudioWithGemini } from '@/features/voice/voiceAiService';
 import { organizeNoteWithGemini } from '@/features/voice/noteOrganizer';
@@ -77,11 +77,12 @@ describe('Unified AI Router — Spec §§7.1–7.5 failover, capabilities & stre
     expect(modelSupportsModality('gemini-3.5-flash-lite', 'vision', 'gemini')).toBe(true);
     expect(modelSupportsModality('gemini-3.5-flash-lite', 'audio', 'gemini')).toBe(true);
 
+    expect(getModelsForProvider('nvidia').map((m) => m.id)).toEqual(['z-ai/glm-5.3-flash']);
     expect(modelSupportsModality('z-ai/glm-5.3-flash', 'text', 'nvidia')).toBe(true);
     expect(modelSupportsModality('z-ai/glm-5.3-flash', 'vision', 'nvidia')).toBe(true);
     expect(modelSupportsModality('z-ai/glm-5.3-flash', 'audio', 'nvidia')).toBe(false);
 
-    expect(modelSupportsModality('nvidia/nemotron-3.5-bolt-e4b', 'text', 'nvidia')).toBe(true);
+    // Removed legacy Nemotron models are no longer in the registry and default false for vision/audio
     expect(modelSupportsModality('nvidia/nemotron-3.5-bolt-e4b', 'vision', 'nvidia')).toBe(false);
     expect(modelSupportsModality('nvidia/nemotron-3.5-bolt-e4b', 'audio', 'nvidia')).toBe(false);
 
@@ -302,19 +303,25 @@ describe('Unified AI Router — Spec §§7.1–7.5 failover, capabilities & stre
       callNvidia,
     });
 
-    await router.executeTask({
-      requestId: 'stream-1',
-      taskName: 'explain_selection',
-      modality: 'text',
-      systemPrompt: 'sys',
-      userPrompt: 'usr',
-      maxOutputTokens: 1000,
-      enableStreaming: true,
-      settings: FULL_SETTINGS,
+    await expect(
+      router.executeTask({
+        requestId: 'stream-1',
+        taskName: 'explain_selection',
+        modality: 'text',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        maxOutputTokens: 1000,
+        enableStreaming: true,
+        settings: FULL_SETTINGS,
+      })
+    ).rejects.toMatchObject({
+      kind: 'timeout',
+      message: expect.stringContaining('stopped mid-stream'),
     });
 
-    // Must NOT retry Gemini mid-stream (1 attempt only!)
+    // Must NOT retry Gemini mid-stream OR silently fire a duplicate NVIDIA fallback!
     expect(callGemini).toHaveBeenCalledTimes(1);
+    expect(callNvidia).not.toHaveBeenCalled();
     expect(sleep).not.toHaveBeenCalled();
   });
 

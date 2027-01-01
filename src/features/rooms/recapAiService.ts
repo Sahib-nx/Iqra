@@ -120,7 +120,8 @@ export async function generateSessionRecapWithGemini(params: {
     | 'sharedChapterLabel'
     | 'sharedLocatorType'
     | 'sharedLocatorValue'
-  >;
+  > & { id?: string };
+  roomId?: string | null;
   readingRange: string;
   selectedSharedItems: readonly RoomSharedItem[];
   approvedVoiceTranscript?: string | null;
@@ -136,8 +137,10 @@ export async function generateSessionRecapWithGemini(params: {
     );
   }
 
+  const roomKey = (params.roomId ?? params.room.id ?? '').trim();
   const routed = await runRoutedAiTask({
     taskName: 'session_recap',
+    scopeKey: roomKey ? `session_recap:${roomKey}` : 'session_recap',
     modality: 'text',
     systemPrompt: buildRecapSystemPrompt(),
     userPrompt: buildRecapUserPrompt({

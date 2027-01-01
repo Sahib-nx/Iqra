@@ -70,6 +70,11 @@ import {
 import { ReaderSettingsModal } from '@/features/reader/ReaderSettingsModal';
 import { StudyInspectorPanel } from '@/features/reader/StudyInspectorPanel';
 import { ExplainSheet } from '@/features/ai/ExplainSheet';
+import {
+  ReadingConversationPanel,
+  type ActiveOcrPageContext,
+} from '@/features/ai/ReadingConversationPanel';
+import type { TempReadingSessionSnapshot } from '@/features/ai/conversationEngine';
 import type { AiSourceContext } from '@/features/ai/types';
 import { VoiceComposer } from '@/features/voice/VoiceComposer';
 import { OcrCaptureModal } from '@/features/ocr/OcrCaptureModal';
@@ -159,9 +164,18 @@ export default function ReaderScreen(): React.JSX.Element {
   const [ocrModalOpen, setOcrModalOpen] = useState(false);
   const [pdfOcrBase64, setPdfOcrBase64] = useState<string | null>(null);
   const [pdfOcrLabel, setPdfOcrLabel] = useState<string | null>(null);
+  const pendingPageCaptureRef = useRef<{
+    resolve: (val: { base64: string; mimeType: string; sourceLabel: string } | null) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
 
-  // Adjustable tablet inspector width
+  // Adjustable tablet inspector width & persistent OCR reading conversation
   const [wideInspector, setWideInspector] = useState(false);
+  const [tabletSideTab, setTabletSideTab] = useState<'notes' | 'chat'>('notes');
+  const [phoneChatOpen, setPhoneChatOpen] = useState(false);
+  const [phoneChatExpanded, setPhoneChatExpanded] = useState(false);
+  const [incomingOcrPage, setIncomingOcrPage] = useState<ActiveOcrPageContext | null>(null);
+  const tempChatSessionRef = useRef<TempReadingSessionSnapshot | null>(null);
 
   // Shared UI state
   const [selectedText, setSelectedText] = useState('');
@@ -203,6 +217,9 @@ export default function ReaderScreen(): React.JSX.Element {
       setHighlights(hls);
       setNotes(nts);
       setReadingHistory(sessions);
+      if (loadedBook.sourceType === 'room_shared') {
+        setWarningNote('Shared room book — your progress, bookmarks, and notes stay private.');
+      }
 
       if (loadedBook.format === 'physical') {
         setPhysicalPageInput(loadedBook.progress?.locatorValue || '1');
@@ -568,6 +585,7 @@ export default function ReaderScreen(): React.JSX.Element {
         numPages?: number;
         page?: number;
         hasTextLayer?: boolean;
+        zoom?: number;
         text?: string;
         base64?: string;
         message?: string;
@@ -576,6 +594,8 @@ export default function ReaderScreen(): React.JSX.Element {
         setPdfShellReady(true);
       } else if (msg.type === 'loaded' && typeof msg.numPages === 'number') {
         setPdfNumPages(msg.numPages);
+      } else if (msg.type === 'zoomChanged' && typeof msg.zoom === 'number') {
+        setPdfZoom(Math.max(0.75, Math.min(3.0, Math.round(msg.zoom * 20) / 20)));
       } else if (msg.type === 'pageRendered') {
         setPdfHasTextLayer(msg.hasTextLayer !== false);
         if (typeof msg.page === 'number' && typeof msg.numPages === 'number') {
@@ -588,13 +608,28 @@ export default function ReaderScreen(): React.JSX.Element {
           );
         }
       } else if (msg.type === 'pageCaptured' && msg.base64) {
-        setPdfOcrBase64(msg.base64);
-        setPdfOcrLabel(`Scanned PDF · Page ${msg.page ?? pdfPage}`);
-        setOcrModalOpen(true);
+        // Ignore stale/late capture events if the OCR modal was already closed or cancelled
+        if (pendingPageCaptureRef.current) {
+          const pending = pendingPageCaptureRef.current;
+          clearTimeout(pending.timer);
+          pendingPageCaptureRef.current = null;
+          pending.resolve({
+            base64: msg.base64,
+            mimeType: 'image/jpeg',
+            sourceLabel: `${book?.title ?? 'PDF'} · Page ${msg.page ?? pdfPage}`,
+          });
+        }
       } else if (msg.type === 'selection') {
         setSelectedText(msg.text ?? '');
       } else if (msg.type === 'error' && msg.message) {
-        setError(msg.message);
+        if (pendingPageCaptureRef.current) {
+          const pending = pendingPageCaptureRef.current;
+          clearTimeout(pending.timer);
+          pendingPageCaptureRef.current = null;
+          pending.resolve(null);
+        } else {
+          setError(msg.message);
+        }
       }
     } catch {
       // Ignore malformed WebView messages
@@ -651,9 +686,13 @@ export default function ReaderScreen(): React.JSX.Element {
     }
   };
 
-  const handleCapturePdfPageForOcr = async (): Promise<void> => {
+  const captureCurrentPdfPageAfterConsent = async (): Promise<{
+    base64: string;
+    mimeType: string;
+    sourceLabel: string;
+  } | null> => {
     if (pdfMode === 'native') {
-      if (!nativePdfSessionId || nativePdfOcrBusy) return;
+      if (!nativePdfSessionId || nativePdfOcrBusy) return null;
       setNativePdfOcrBusy(true);
       try {
         const b64 = await renderNativePdfPageBase64(
@@ -661,23 +700,38 @@ export default function ReaderScreen(): React.JSX.Element {
           Math.max(0, pdfPage - 1),
           1400
         );
-        if (!b64) {
-          showNotice('Could not capture this PDF page for OCR.');
-          return;
-        }
-        setPdfOcrBase64(b64);
-        setPdfOcrLabel(`${book?.title ?? 'PDF'} · Page ${pdfPage}`);
-        setOcrModalOpen(true);
-      } catch (err: unknown) {
-        showNotice(err instanceof Error ? err.message : 'Unable to capture page for OCR.');
+        if (!b64) return null;
+        return {
+          base64: b64,
+          mimeType: 'image/jpeg',
+          sourceLabel: `${book?.title ?? 'PDF'} · Page ${pdfPage}`,
+        };
       } finally {
         setNativePdfOcrBusy(false);
       }
-      return;
     }
-    pdfWebViewRef.current?.injectJavaScript(
-      'if (window.__IQRA_PDF__ && window.__IQRA_PDF__.captureCurrentPage) { window.__IQRA_PDF__.captureCurrentPage(); } true;'
-    );
+
+    return new Promise((resolve) => {
+      if (pendingPageCaptureRef.current) {
+        clearTimeout(pendingPageCaptureRef.current.timer);
+        pendingPageCaptureRef.current.resolve(null);
+      }
+      const timer = setTimeout(() => {
+        pendingPageCaptureRef.current = null;
+        resolve(null);
+      }, 10_000);
+      pendingPageCaptureRef.current = { resolve, timer };
+      pdfWebViewRef.current?.injectJavaScript(
+        'if (window.__IQRA_PDF__ && window.__IQRA_PDF__.captureCurrentPage) { window.__IQRA_PDF__.captureCurrentPage(); } true;'
+      );
+    });
+  };
+
+  // Opens shared OCR modal with ZERO image capture until user explicitly checks consent
+  const handleOpenPdfOcr = (): void => {
+    setPdfOcrBase64(null);
+    setPdfOcrLabel(`${book?.title ?? 'PDF'} · Page ${pdfPage}`);
+    setOcrModalOpen(true);
   };
 
   const changeEpubChapter = (nextIndex: number): void => {
@@ -842,9 +896,33 @@ export default function ReaderScreen(): React.JSX.Element {
           <Camera size={19} color={theme.colors.accent} strokeWidth={1.75} />
         </Pressable>
 
+        {book?.format === 'pdf' ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Extract text from current PDF page using OCR"
+            onPress={handleOpenPdfOcr}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              minHeight: 36,
+              paddingHorizontal: 10,
+              borderRadius: theme.radii.sm,
+              borderWidth: 1,
+              borderColor: theme.colors.borderStrong,
+              backgroundColor: theme.colors.surfaceSubtle,
+            }}
+          >
+            <Camera size={15} color={theme.colors.accent} strokeWidth={1.75} />
+            <AppText variant="caption" tone="accent">
+              OCR
+            </AppText>
+          </Pressable>
+        ) : null}
+
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Ask a voice question"
+          accessibilityLabel="Open Voice Notes and transcription"
           onPress={() => setVoiceModalOpen(true)}
           style={styles.iconBtn}
         >
@@ -1222,7 +1300,7 @@ export default function ReaderScreen(): React.JSX.Element {
                   <Pressable
                     accessibilityRole="button"
                     disabled={nativePdfOcrBusy}
-                    onPress={() => void handleCapturePdfPageForOcr()}
+                    onPress={handleOpenPdfOcr}
                     style={[
                       styles.selAction,
                       {
@@ -1234,7 +1312,7 @@ export default function ReaderScreen(): React.JSX.Element {
                   >
                     <Camera size={14} color={theme.colors.onAccent} strokeWidth={1.75} />
                     <AppText variant="caption" tone="onAccent">
-                      {nativePdfOcrBusy ? 'Capturing…' : 'OCR Page'}
+                      Extract Text (OCR)
                     </AppText>
                   </Pressable>
                 </View>
@@ -1473,7 +1551,77 @@ export default function ReaderScreen(): React.JSX.Element {
                 }}
               />
             ) : (
-              inspectorElement
+              <View style={{ flex: 1 }}>
+                {book ? (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      borderBottomWidth: 1,
+                      borderBottomColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface,
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: tabletSideTab === 'notes' }}
+                      onPress={() => setTabletSideTab('notes')}
+                      style={{
+                        flex: 1,
+                        minHeight: 40,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderBottomWidth: 2,
+                        borderBottomColor:
+                          tabletSideTab === 'notes' ? theme.colors.accent : 'transparent',
+                      }}
+                    >
+                      <AppText
+                        variant="caption"
+                        tone={tabletSideTab === 'notes' ? 'accent' : 'secondary'}
+                      >
+                        Study Notes
+                      </AppText>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: tabletSideTab === 'chat' }}
+                      onPress={() => setTabletSideTab('chat')}
+                      style={{
+                        flex: 1,
+                        minHeight: 40,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderBottomWidth: 2,
+                        borderBottomColor:
+                          tabletSideTab === 'chat' ? theme.colors.accent : 'transparent',
+                      }}
+                    >
+                      <AppText
+                        variant="caption"
+                        tone={tabletSideTab === 'chat' ? 'accent' : 'secondary'}
+                      >
+                        Reading Chat
+                      </AppText>
+                    </Pressable>
+                  </View>
+                ) : null}
+                {book && tabletSideTab === 'chat' ? (
+                  <ReadingConversationPanel
+                    bookId={book.id}
+                    bookTitle={book.title}
+                    bookEdition={book.edition}
+                    chapterLabel={currentLocator.label}
+                    currentPageLabel={currentLocator.label}
+                    currentLocatorValue={currentLocator.value}
+                    incomingOcrPage={incomingOcrPage}
+                    onIncomingOcrConsumed={() => setIncomingOcrPage(null)}
+                    tempSessionRef={tempChatSessionRef}
+                    presentation="tablet_pane"
+                  />
+                ) : (
+                  inspectorElement
+                )}
+              </View>
             )}
           </View>
         ) : null}
@@ -1547,6 +1695,7 @@ export default function ReaderScreen(): React.JSX.Element {
               <VoiceComposer
                 bookId={book?.id ?? null}
                 bookTitle={book?.title ?? null}
+                bookEdition={book?.edition ?? null}
                 chapterLabel={currentLocator.label}
                 locatorType={currentLocator.type}
                 locatorValue={currentLocator.value}
@@ -1588,23 +1737,32 @@ export default function ReaderScreen(): React.JSX.Element {
           locatorValue={currentLocator.value}
           initialBase64={pdfOcrBase64}
           initialSourceLabel={pdfOcrLabel}
+          onCaptureCurrentPage={
+            book.format === 'pdf' ? captureCurrentPdfPageAfterConsent : undefined
+          }
           onClose={() => {
+            if (pendingPageCaptureRef.current) {
+              clearTimeout(pendingPageCaptureRef.current.timer);
+              pendingPageCaptureRef.current.resolve(null);
+              pendingPageCaptureRef.current = null;
+            }
             setOcrModalOpen(false);
             setPdfOcrBase64(null);
             setPdfOcrLabel(null);
           }}
           onExplainText={(text) => {
-            setExplainIsVoice(false);
-            setExplainContext({
-              bookId: book.id,
-              bookTitle: book.title,
-              bookAuthor: book.author,
-              bookEdition: book.edition,
-              chapterLabel: currentLocator.label,
-              locatorType: currentLocator.type,
+            setIncomingOcrPage({
+              pageLabel: currentLocator.label,
               locatorValue: currentLocator.value,
-              selectedText: text,
+              extractedText: text,
             });
+            if (isTabletSplit) {
+              setExplainContext(null);
+              setTabletSideTab('chat');
+            } else {
+              setPhoneChatExpanded(false);
+              setPhoneChatOpen(true);
+            }
           }}
           onSaveToNotes={async (title, body) => {
             const created = await addNote({
@@ -1619,6 +1777,44 @@ export default function ReaderScreen(): React.JSX.Element {
           }}
           onNotice={showNotice}
         />
+      ) : null}
+      {!isTabletSplit && book && phoneChatOpen ? (
+        <Modal
+          visible
+          transparent
+          animationType="slide"
+          onRequestClose={() => setPhoneChatOpen(false)}
+        >
+          <View style={styles.modalInspectorBackdrop}>
+            <View
+              style={[
+                {
+                  backgroundColor: theme.colors.surface,
+                  borderTopColor: theme.colors.border,
+                  borderTopWidth: 1,
+                  height: phoneChatExpanded ? '96%' : '58%',
+                  paddingBottom: Math.max(insets.bottom, 6),
+                },
+              ]}
+            >
+              <ReadingConversationPanel
+                bookId={book.id}
+                bookTitle={book.title}
+                bookEdition={book.edition}
+                chapterLabel={currentLocator.label}
+                currentPageLabel={currentLocator.label}
+                currentLocatorValue={currentLocator.value}
+                incomingOcrPage={incomingOcrPage}
+                onIncomingOcrConsumed={() => setIncomingOcrPage(null)}
+                tempSessionRef={tempChatSessionRef}
+                presentation="phone_sheet"
+                expanded={phoneChatExpanded}
+                onToggleExpand={() => setPhoneChatExpanded((v) => !v)}
+                onClose={() => setPhoneChatOpen(false)}
+              />
+            </View>
+          </View>
+        </Modal>
       ) : null}
     </View>
   );

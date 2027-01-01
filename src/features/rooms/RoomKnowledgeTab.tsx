@@ -276,6 +276,7 @@ export function RoomKnowledgeTab({
         sourceText: src.body,
         bookTitle: src.bookTitle ?? room.bookTitle,
         chapterLabel: src.chapterLabel ?? room.sharedChapterLabel,
+        entityKey: `${room.id}:${src.id}`,
         language: genLang,
         signal: controller.signal,
       });

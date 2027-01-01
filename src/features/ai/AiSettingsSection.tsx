@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Pressable, StyleSheet, TextInput, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, TextInput, View } from 'react-native';
+import { ChevronDown, ChevronUp, ExternalLink } from 'lucide-react-native';
 
 import { AppButton } from '@/components/AppButton';
 import { AppText } from '@/components/AppText';
@@ -38,11 +39,50 @@ const INITIAL_CARD_STATE: ProviderCardState = {
 const GEMINI_MODELS = getModelsForProvider('gemini');
 const NVIDIA_MODELS = getModelsForProvider('nvidia');
 
+export interface ProviderSetupGuide {
+  provider: AiProviderId;
+  buttonLabel: string;
+  url: string;
+  intro: string;
+  steps: readonly string[];
+  modelNote?: string;
+}
+
+export const PROVIDER_SETUP_GUIDES: Record<AiProviderId, ProviderSetupGuide> = {
+  gemini: {
+    provider: 'gemini',
+    buttonLabel: 'Get Gemini API Key',
+    url: 'https://aistudio.google.com/app/apikey',
+    intro: 'Use your own personal Google Gemini API key. It is stored securely on this device only.',
+    steps: [
+      'Tap "Get Gemini API Key" below and sign in with your Google account.',
+      'Click "Create API key" in Google AI Studio.',
+      'Copy the generated key.',
+      'Paste it into the field above, tap Save Key, then tap Test Connection.',
+    ],
+  },
+  nvidia: {
+    provider: 'nvidia',
+    buttonLabel: 'Get NVIDIA API Key',
+    url: 'https://build.nvidia.com/settings/api-keys',
+    intro: 'Optional backup provider using your own personal NVIDIA NIM API key.',
+    modelNote:
+      'اقرأ uses z-ai/glm-5.3-flash on NVIDIA NIM for supported text and vision tasks. Urdu audio transcription stays on Gemini.',
+    steps: [
+      'Tap "Get NVIDIA API Key" below and sign in to NVIDIA Build.',
+      'Click "Generate API Key" and copy the key (starts with nvapi-).',
+      'Paste it into the field above, tap Save Key, then tap Test Connection.',
+      'Enable the toggle above to allow backup failover when Gemini hits limits.',
+    ],
+  },
+};
+
 export function AiSettingsSection(): React.JSX.Element {
   const { theme } = useTheme();
   const [settings, setSettings] = useState<AiUserSettings>(DEFAULT_AI_USER_SETTINGS);
   const [geminiState, setGeminiState] = useState<ProviderCardState>(INITIAL_CARD_STATE);
   const [nvidiaState, setNvidiaState] = useState<ProviderCardState>(INITIAL_CARD_STATE);
+  const [expandedGuide, setExpandedGuide] = useState<AiProviderId | null>(null);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
@@ -167,7 +207,7 @@ export function AiSettingsSection(): React.JSX.Element {
       const result =
         provider === 'gemini'
           ? await testGeminiConnection({ apiKey: storedKey, model: settings.geminiModel })
-          : await testNvidiaConnection({ apiKey: storedKey });
+          : await testNvidiaConnection({ apiKey: storedKey, model: settings.nvidiaModel });
 
       if (result.ok) {
         setProviderState(provider, (prev) => ({
@@ -285,7 +325,7 @@ export function AiSettingsSection(): React.JSX.Element {
             accessibilityLabel={`Save ${params.title} key`}
           />
           <AppButton
-            label="Test"
+            label="Test Connection"
             variant="secondary"
             onPress={() => void handleTestKey(params.provider)}
             loading={params.state.testing}
@@ -324,6 +364,74 @@ export function AiSettingsSection(): React.JSX.Element {
             ))}
           </View>
         </View>
+
+        {(() => {
+          const guide = PROVIDER_SETUP_GUIDES[params.provider];
+          const isOpen = expandedGuide === params.provider;
+          return (
+            <View
+              style={{
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+                paddingTop: theme.spacing.sm,
+                gap: theme.spacing.sm,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: isOpen }}
+                accessibilityLabel={`How to get a ${params.title} API key`}
+                onPress={() => setExpandedGuide((cur) => (cur === params.provider ? null : params.provider))}
+                style={styles.rowBetween}
+              >
+                <AppText variant="caption" tone="accent">
+                  How to get a key
+                </AppText>
+                {isOpen ? (
+                  <ChevronUp size={16} color={theme.colors.accent} strokeWidth={1.75} />
+                ) : (
+                  <ChevronDown size={16} color={theme.colors.accent} strokeWidth={1.75} />
+                )}
+              </Pressable>
+
+              {isOpen ? (
+                <View style={{ gap: theme.spacing.xs }}>
+                  <AppText variant="caption" tone="secondary">
+                    {guide.intro}
+                  </AppText>
+                  {guide.modelNote ? (
+                    <AppText variant="caption" tone="muted">
+                      {guide.modelNote}
+                    </AppText>
+                  ) : null}
+                  {guide.steps.map((step, idx) => (
+                    <AppText key={step} variant="caption" tone="secondary">
+                      {idx + 1}. {step}
+                    </AppText>
+                  ))}
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel={guide.buttonLabel}
+                    onPress={() => void Linking.openURL(guide.url).catch(() => {})}
+                    style={[
+                      styles.linkBtn,
+                      {
+                        borderColor: theme.colors.accent,
+                        backgroundColor: theme.colors.accentSubtle,
+                        borderRadius: theme.radii.sm,
+                      },
+                    ]}
+                  >
+                    <ExternalLink size={14} color={theme.colors.accent} strokeWidth={1.75} />
+                    <AppText variant="caption" tone="accent">
+                      {guide.buttonLabel}
+                    </AppText>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+          );
+        })()}
       </View>
     </Surface>
   );
@@ -490,5 +598,15 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 12,
     fontSize: 15,
+  },
+  linkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    minHeight: 40,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    marginTop: 4,
   },
 });

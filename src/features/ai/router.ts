@@ -12,6 +12,7 @@ import type { StreamPhase } from './adapters/sseTransport';
 import {
   buildExplanationCacheKey,
   canCacheExplanation,
+  DEFAULT_CACHE_OWNER_ID,
   DEFAULT_CACHE_TTL_MS,
   isCacheEntryFresh,
   type ExplanationCacheStore,
@@ -44,6 +45,8 @@ export interface AiRouterDependencies {
   callGemini: (input: ProviderGenerateInput) => Promise<ProviderGenerateOutput>;
   callNvidia: (input: ProviderGenerateInput) => Promise<ProviderGenerateOutput>;
   cache?: ExplanationCacheStore;
+  /** Resolves the active user/guest ID to isolate cached explanations across accounts. */
+  getOwnerId?: () => Promise<string>;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   timeoutMs?: number;
@@ -51,6 +54,10 @@ export interface AiRouterDependencies {
 
 export interface ExplainRequest {
   requestId: string;
+  /** Optional superseding scope key (defaults to 'explain'). Unrelated scopes never cancel each other. */
+  scopeKey?: string;
+  /** Optional explicit cache owner ID (overrides deps.getOwnerId). */
+  ownerId?: string;
   task: AiTaskType;
   context: AiSourceContext;
   language: AiTargetLanguage;
@@ -58,6 +65,7 @@ export interface ExplainRequest {
   settings: AiUserSettings;
   followUpQuestion?: string;
   history?: readonly AiConversationTurn[];
+  contextSummary?: string;
   /** Optional explicit provider override (e.g., user tapped "Switch provider") */
   preferredProvider?: AiProviderId;
   /** Skip reading cache when user explicitly asks to retry / regenerate */
@@ -71,6 +79,8 @@ export interface ExplainRequest {
 
 export interface AiTaskRequest {
   requestId: string;
+  /** Optional superseding scope key (defaults to taskName). Unrelated scopes never cancel each other. */
+  scopeKey?: string;
   taskName: string;
   modality: AiModality;
   systemPrompt: string;
@@ -78,6 +88,8 @@ export interface AiTaskRequest {
   inlineMedia?: InlineMediaPart;
   maxOutputTokens: number;
   timeoutMs?: number;
+  /** Default true for structured JSON tasks; set false for plain-text chat responses */
+  expectJson?: boolean;
   settings: AiUserSettings;
   preferredProvider?: AiProviderId;
   enableStreaming?: boolean;
@@ -147,7 +159,7 @@ export interface AiRouter {
   isProviderCoolingDown(provider: AiProviderId): boolean;
   getCooldownRemainingMs(provider: AiProviderId): number;
   clearCooldowns(): void;
-  invalidateActiveRequest(requestId: string): boolean;
+  invalidateActiveRequest(requestId: string, scopeKey?: string): boolean;
 }
 
 /**
@@ -167,13 +179,16 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
     callGemini: overrides?.callGemini ?? generateWithGemini,
     callNvidia: overrides?.callNvidia ?? generateWithNvidia,
     cache: overrides?.cache,
+    getOwnerId: overrides?.getOwnerId ?? (async () => DEFAULT_CACHE_OWNER_ID),
     now: overrides?.now ?? (() => Date.now()),
     sleep: overrides?.sleep ?? defaultSleep,
     timeoutMs: overrides?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   };
 
   const cooldownUntil = new Map<AiProviderId, number>();
-  let latestRequestId: string | null = null;
+  // Track latest request ID per logical scope so unrelated features (e.g. OCR vs ExplainSheet vs Voice)
+  // never falsely cancel or supersede each other on the shared singleton router.
+  const latestRequestIdByScope = new Map<string, string>();
 
   function isCoolingDown(provider: AiProviderId): boolean {
     const until = cooldownUntil.get(provider);
@@ -192,11 +207,12 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
   }
 
   function ensureNotStaleOrAborted(
+    scopeKey: string,
     requestId: string,
     provider: AiProviderId,
     signal?: AbortSignal
   ): void {
-    if (signal?.aborted || latestRequestId !== requestId) {
+    if (signal?.aborted || latestRequestIdByScope.get(scopeKey) !== requestId) {
       throw new AiProviderError({
         kind: 'cancelled',
         provider,
@@ -206,6 +222,7 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
   }
 
   async function invokeProviderWithBoundedRetry(params: {
+    scopeKey: string;
     requestId: string;
     provider: AiProviderId;
     apiKey: string;
@@ -215,18 +232,19 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
     timeoutMs?: number;
     inlineMedia?: InlineMediaPart;
     enableStreaming?: boolean;
+    expectJson?: boolean;
     signal?: AbortSignal;
     onPhase?: (phase: StreamPhase, provider: AiProviderId) => void;
     onStreamDelta?: (deltaText: string, totalChars: number, provider: AiProviderId) => void;
     allowSingleRetry: boolean;
-  }): Promise<ProviderGenerateOutput> {
+  }): Promise<{ output: ProviderGenerateOutput; receivedStreamChunk: boolean }> {
     const callFn = params.provider === 'gemini' ? deps.callGemini : deps.callNvidia;
     const maxAttempts = params.allowSingleRetry ? 2 : 1;
     let lastError: AiProviderError | null = null;
     let receivedStreamChunk = false;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      ensureNotStaleOrAborted(params.requestId, params.provider, params.signal);
+      ensureNotStaleOrAborted(params.scopeKey, params.requestId, params.provider, params.signal);
       try {
         const output = await callFn({
           apiKey: params.apiKey,
@@ -236,29 +254,30 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           timeoutMs: params.timeoutMs ?? deps.timeoutMs!,
           inlineMedia: params.inlineMedia,
           enableStreaming: params.enableStreaming,
+          expectJson: params.expectJson,
           signal: params.signal,
           onPhase: (phase) => {
             if (phase === 'receiving') {
               receivedStreamChunk = true;
             }
-            if (latestRequestId === params.requestId) {
+            if (latestRequestIdByScope.get(params.scopeKey) === params.requestId) {
               params.onPhase?.(phase, params.provider);
             }
           },
           onFirstToken: (ttftMs) => {
-            if (latestRequestId === params.requestId) {
+            if (latestRequestIdByScope.get(params.scopeKey) === params.requestId) {
               perf.recordDuration('ai_ttft', ttftMs, params.provider);
             }
           },
           onStreamDelta: (delta, total) => {
             receivedStreamChunk = true;
-            if (latestRequestId === params.requestId) {
+            if (latestRequestIdByScope.get(params.scopeKey) === params.requestId) {
               params.onStreamDelta?.(delta, total, params.provider);
             }
           },
         });
-        ensureNotStaleOrAborted(params.requestId, params.provider, params.signal);
-        return output;
+        ensureNotStaleOrAborted(params.scopeKey, params.requestId, params.provider, params.signal);
+        return { output, receivedStreamChunk };
       } catch (err: unknown) {
         const providerErr =
           err instanceof AiProviderError
@@ -283,6 +302,10 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
         ) {
           await deps.sleep!(backoffWithJitter(attempt), params.signal);
           continue;
+        }
+        if (receivedStreamChunk) {
+          const tagged = Object.assign(providerErr, { streamedPartial: true });
+          throw tagged;
         }
         throw providerErr;
       }
@@ -312,17 +335,28 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
       cooldownUntil.clear();
     },
 
-    invalidateActiveRequest(requestId: string): boolean {
-      if (latestRequestId === requestId) {
-        latestRequestId = null;
-        return true;
+    invalidateActiveRequest(requestId: string, scopeKey?: string): boolean {
+      if (scopeKey) {
+        if (latestRequestIdByScope.get(scopeKey) === requestId) {
+          latestRequestIdByScope.delete(scopeKey);
+          return true;
+        }
+        return false;
       }
-      return false;
+      let removed = false;
+      for (const [key, val] of latestRequestIdByScope.entries()) {
+        if (val === requestId) {
+          latestRequestIdByScope.delete(key);
+          removed = true;
+        }
+      }
+      return removed;
     },
 
     async executeTask(req: AiTaskRequest): Promise<AiTaskResult> {
       const startedAt = deps.now!();
-      latestRequestId = req.requestId;
+      const scopeKey = req.scopeKey ?? req.taskName;
+      latestRequestIdByScope.set(scopeKey, req.requestId);
 
       const primary: AiProviderId = req.preferredProvider ?? 'gemini';
       const secondary: AiProviderId = primary === 'gemini' ? 'nvidia' : 'gemini';
@@ -375,7 +409,8 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
         usedFallback: boolean,
         fallbackReason: string | null
       ): Promise<AiTaskResult> => {
-        const out = await invokeProviderWithBoundedRetry({
+        const { output: out } = await invokeProviderWithBoundedRetry({
+          scopeKey,
           requestId: req.requestId,
           provider,
           apiKey,
@@ -385,6 +420,7 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           timeoutMs: req.timeoutMs,
           inlineMedia: req.inlineMedia,
           enableStreaming: req.enableStreaming,
+          expectJson: req.expectJson,
           signal: req.signal,
           onPhase: req.onPhase,
           onStreamDelta: req.onStreamDelta,
@@ -443,6 +479,17 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           throw primaryErr;
         }
 
+        // Spec §7.2: if the primary stream already started delivering partial output before
+        // dropping, do NOT silently start a duplicate secondary request — surface retry/switch.
+        if ((primaryErr as { streamedPartial?: boolean }).streamedPartial) {
+          throw new AiProviderError({
+            kind: primaryErr.kind,
+            provider: primary,
+            statusCode: primaryErr.statusCode,
+            message: `${primary === 'gemini' ? 'Gemini' : 'NVIDIA'} stopped mid-stream (${primaryErr.kind.replace('_', ' ')}). Your state is preserved — tap Retry or Switch provider.`,
+          });
+        }
+
         if (primaryErr.kind === 'quota_exhausted') {
           markCooldown(primary, primaryErr.retryAfterMs);
         }
@@ -463,6 +510,7 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           Boolean(secondaryKey) &&
           !isCoolingDown(secondary) &&
           (primaryErr.kind === 'quota_exhausted' ||
+            primaryErr.kind === 'provider_unavailable' ||
             primaryErr.kind === 'server_error' ||
             primaryErr.kind === 'timeout' ||
             primaryErr.kind === 'network_error' ||
@@ -513,7 +561,8 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
 
     async explain(req: ExplainRequest): Promise<AiResponseResult> {
       const startedAt = deps.now!();
-      latestRequestId = req.requestId;
+      const scopeKey = req.scopeKey ?? 'explain';
+      latestRequestIdByScope.set(scopeKey, req.requestId);
 
       const primary: AiProviderId = req.preferredProvider ?? 'gemini';
       const secondary: AiProviderId = primary === 'gemini' ? 'nvidia' : 'gemini';
@@ -536,11 +585,17 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
         });
       }
 
+      // Resolve active account owner so cached explanations can NEVER leak across accounts
+      const resolvedOwnerId =
+        (req.ownerId ?? (await deps.getOwnerId!().catch(() => DEFAULT_CACHE_OWNER_ID))).trim() ||
+        DEFAULT_CACHE_OWNER_ID;
+
       // Check local cache ONLY for standalone passage explanations (not follow-ups)
       const shouldUseCache =
         req.task === 'explain_selection' && !req.bypassCache && Boolean(deps.cache);
       const cacheKeyFor = (p: AiProviderId): string =>
         buildExplanationCacheKey({
+          ownerId: resolvedOwnerId,
           context: req.context,
           language: req.language,
           detail: req.detail,
@@ -551,9 +606,16 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
       if (shouldUseCache && deps.cache) {
         for (const candidate of [primary, secondary]) {
           if (!enabledFor(candidate)) continue;
-          const cached = await deps.cache.get(cacheKeyFor(candidate));
-          if (cached && isCacheEntryFresh(cached, deps.now!()) && canCacheExplanation(cached.explanation)) {
-            ensureNotStaleOrAborted(req.requestId, candidate, req.signal);
+          const cached = await deps.cache.get(cacheKeyFor(candidate), resolvedOwnerId);
+          const ownerMatches =
+            !cached?.ownerId || cached.ownerId === resolvedOwnerId;
+          if (
+            cached &&
+            ownerMatches &&
+            isCacheEntryFresh(cached, deps.now!()) &&
+            canCacheExplanation(cached.explanation)
+          ) {
+            ensureNotStaleOrAborted(scopeKey, req.requestId, candidate, req.signal);
             return {
               data: cached.explanation,
               provider: cached.provider,
@@ -576,6 +638,7 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
         detail: req.detail,
         followUpQuestion: req.followUpQuestion,
         history: req.history,
+        contextSummary: req.contextSummary,
       });
       const maxOutputTokens = getMaxOutputTokensForTask(req.task, req.detail);
 
@@ -587,7 +650,8 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
         fallbackReason: string | null
       ): Promise<AiResponseResult> => {
         const model = modelFor(provider);
-        const rawOutput = await invokeProviderWithBoundedRetry({
+        const { output: rawOutput } = await invokeProviderWithBoundedRetry({
+          scopeKey,
           requestId: req.requestId,
           provider,
           apiKey,
@@ -595,6 +659,7 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           prompt,
           maxOutputTokens,
           enableStreaming: req.enableStreaming,
+          expectJson: true,
           signal: req.signal,
           onPhase: req.onPhase,
           onStreamDelta: req.onStreamDelta,
@@ -603,7 +668,7 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
 
         // Parse & strictly validate — also enforces downgrading AI "verified" -> "unverified"
         const validated = parseAndValidateExplanation(rawOutput.rawText, provider);
-        ensureNotStaleOrAborted(req.requestId, provider, req.signal);
+        ensureNotStaleOrAborted(scopeKey, req.requestId, provider, req.signal);
 
         const totalLatencyMs = Math.max(0, deps.now!() - startedAt);
         perf.recordDuration('ai_total_latency', totalLatencyMs, provider);
@@ -623,6 +688,7 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           const nowMs = deps.now!();
           await deps.cache.set({
             cacheKey: cacheKeyFor(provider),
+            ownerId: resolvedOwnerId,
             provider,
             model: rawOutput.model,
             promptVersion: prompt.promptVersion,
@@ -692,6 +758,16 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           throw primaryErr;
         }
 
+        // Spec §7.2: never launch a duplicate fallback request if primary already streamed partial text
+        if ((primaryErr as { streamedPartial?: boolean }).streamedPartial) {
+          throw new AiProviderError({
+            kind: primaryErr.kind,
+            provider: primary,
+            statusCode: primaryErr.statusCode,
+            message: `${primary === 'gemini' ? 'Gemini' : 'NVIDIA'} stopped mid-stream (${primaryErr.kind.replace('_', ' ')}). Tap Retry or Switch provider.`,
+          });
+        }
+
         // Spec §7.2: 429 quota_exhausted -> mark temporary cooldown window
         if (primaryErr.kind === 'quota_exhausted') {
           markCooldown(primary, primaryErr.retryAfterMs);
@@ -707,6 +783,7 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           !isCoolingDown(secondary) &&
           modelSupportsModality(modelFor(secondary), 'text', secondary) &&
           (primaryErr.kind === 'quota_exhausted' ||
+            primaryErr.kind === 'provider_unavailable' ||
             primaryErr.kind === 'server_error' ||
             primaryErr.kind === 'timeout' ||
             primaryErr.kind === 'network_error' ||
@@ -718,13 +795,41 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
           const secondaryLabel = secondary === 'gemini' ? 'Gemini' : 'NVIDIA';
           const reasonMap: Record<string, string> = {
             quota_exhausted: `${primaryLabel} quota reached — answered via ${secondaryLabel}`,
+            provider_unavailable: `${primaryLabel} model unavailable — answered via ${secondaryLabel}`,
             server_error: `${primaryLabel} unavailable — answered via ${secondaryLabel}`,
             timeout: `${primaryLabel} timed out — answered via ${secondaryLabel}`,
+            network_error: `${primaryLabel} network error — answered via ${secondaryLabel}`,
             malformed_output: `${primaryLabel} response was incomplete — answered via ${secondaryLabel}`,
             invalid_key: `${primaryLabel} key rejected (fallback opt-in enabled) — answered via ${secondaryLabel}`,
           };
           const reason = reasonMap[primaryErr.kind] ?? `Answered via ${secondaryLabel}`;
-          return attemptProvider(secondary, secondaryKey, false, true, reason);
+          try {
+            return await attemptProvider(secondary, secondaryKey, false, true, reason);
+          } catch (fbErr: unknown) {
+            if (fbErr instanceof AiProviderError && fbErr.kind === 'cancelled') {
+              throw fbErr;
+            }
+            const fbProviderErr =
+              fbErr instanceof AiProviderError
+                ? fbErr
+                : new AiProviderError({
+                    kind: 'provider_unavailable',
+                    provider: secondary,
+                    message: 'Fallback provider failed.',
+                  });
+            if (fbProviderErr.kind === 'quota_exhausted') {
+              markCooldown(secondary, fbProviderErr.retryAfterMs);
+            }
+            throw new AiProviderError({
+              kind: fbProviderErr.kind,
+              provider: secondary,
+              statusCode: fbProviderErr.statusCode,
+              message:
+                fbProviderErr.kind === 'malformed_output'
+                  ? `Both ${primaryLabel} and ${secondaryLabel} failed (fallback returned invalid output). Your reading state is preserved — tap Retry.`
+                  : `Both ${primaryLabel} and ${secondaryLabel} are unavailable (${fbProviderErr.kind.replace('_', ' ')}). Your reading state is preserved — tap Retry.`,
+            });
+          }
         }
 
         throw primaryErr;

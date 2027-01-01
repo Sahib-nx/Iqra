@@ -14,6 +14,7 @@ import {
   removeCachedSharedItem,
   upsertCachedStudyCollection,
 } from '@/data/sqlite/roomRepositories';
+import { clearAiResponseCache } from '@/data/sqlite/aiRepositories';
 import { getSupabaseClient } from '@/data/supabase/client';
 import type { BookFormat, BookLanguage, LocatorType } from '@/domain/models';
 import {
@@ -210,21 +211,33 @@ export async function getCurrentAuthUser(): Promise<{ id: string; email: string 
 export async function signInWithEmail(email: string, password: string): Promise<void> {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase is not configured in this build.');
-  const { error } = await client.auth.signInWithPassword({
+  const { data: before } = await client.auth.getSession().catch(() => ({ data: { session: null } }));
+  const prevUserId = before?.session?.user?.id ?? null;
+  const { data, error } = await client.auth.signInWithPassword({
     email: email.trim(),
     password,
   });
   if (error) throw new Error(error.message);
+  const nextUserId = data?.session?.user?.id ?? null;
+  if (prevUserId !== nextUserId) {
+    await clearAiResponseCache().catch(() => {});
+  }
 }
 
 export async function signUpWithEmail(email: string, password: string): Promise<string> {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase is not configured in this build.');
+  const { data: before } = await client.auth.getSession().catch(() => ({ data: { session: null } }));
+  const prevUserId = before?.session?.user?.id ?? null;
   const { data, error } = await client.auth.signUp({
     email: email.trim(),
     password,
   });
   if (error) throw new Error(error.message);
+  const nextUserId = data?.session?.user?.id ?? null;
+  if (data.session && prevUserId !== nextUserId) {
+    await clearAiResponseCache().catch(() => {});
+  }
   return data.session
     ? 'Account created and signed in.'
     : 'Account created. Check your email to confirm before signing in.';
@@ -232,8 +245,14 @@ export async function signUpWithEmail(email: string, password: string): Promise<
 
 export async function signOutAccount(): Promise<void> {
   const client = getSupabaseClient();
-  if (!client) return;
-  await client.auth.signOut();
+  try {
+    if (client) {
+      await client.auth.signOut();
+    }
+  } finally {
+    // Always clear local AI explanation cache on room sign-out, even offline or on remote error.
+    await clearAiResponseCache().catch(() => {});
+  }
 }
 
 export async function fetchActiveRooms(): Promise<ReadingRoom[]> {
@@ -1036,6 +1055,11 @@ export function subscribeToRoomRealtime(params: {
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'room_session_recaps', filter: `room_id=eq.${params.roomId}` },
+      scheduleRemoteRefresh
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'room_shared_books', filter: `room_id=eq.${params.roomId}` },
       scheduleRemoteRefresh
     )
     .subscribe(async (status) => {

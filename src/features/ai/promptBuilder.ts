@@ -21,7 +21,14 @@ export interface BuiltPrompt {
 }
 
 function truncateCleanly(input: string, maxLen: number): string {
-  const normalized = input.replace(/\s+/g, ' ').trim();
+  // Preserve intentional paragraph/line breaks (useful for OCR pages, poetry, and structured text)
+  // while collapsing redundant horizontal whitespace and excessive blank lines.
+  const normalized = input
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
   if (normalized.length <= maxLen) {
     return normalized;
   }
@@ -120,6 +127,7 @@ export function buildExplainPrompt(params: {
   detail: AiDetailLevel;
   followUpQuestion?: string;
   history?: readonly AiConversationTurn[];
+  contextSummary?: string;
 }): BuiltPrompt {
   const systemPrompt = buildSystemPrompt(params.language, params.detail);
 
@@ -155,9 +163,16 @@ export function buildExplainPrompt(params: {
     );
   }
 
-  const summary = params.history ? buildConversationSummary(params.history) : '';
-  if (summary) {
-    sections.push(`RECENT CONVERSATION CONTEXT:\n${summary}`);
+  const summaryLines: string[] = [];
+  if (params.contextSummary?.trim()) {
+    summaryLines.push(`Earlier summary: ${truncateCleanly(params.contextSummary, 900)}`);
+  }
+  const recentSummary = params.history ? buildConversationSummary(params.history) : '';
+  if (recentSummary) {
+    summaryLines.push(recentSummary);
+  }
+  if (summaryLines.length > 0) {
+    sections.push(`RECENT CONVERSATION CONTEXT:\n${summaryLines.join('\n')}`);
   }
 
   if (params.task === 'reading_followup' && params.followUpQuestion?.trim()) {

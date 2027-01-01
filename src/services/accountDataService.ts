@@ -1,5 +1,6 @@
 import { File, Paths } from 'expo-file-system';
 
+import { clearAiResponseCache } from '@/data/sqlite/aiRepositories';
 import { getDatabase } from '@/data/sqlite/database';
 import { getSupabaseClient } from '@/data/supabase/client';
 import { aiKeyStore } from '@/services/aiKeyStore';
@@ -155,8 +156,14 @@ export const DELETE_ACCOUNT_CONFIRM_PHRASE = 'DELETE_MY_ACCOUNT';
  */
 export async function signOutAccountOnly(): Promise<void> {
   const client = getSupabaseClient();
-  if (client) {
-    await client.auth.signOut();
+  try {
+    if (client) {
+      await client.auth.signOut();
+    }
+  } finally {
+    // Always clear local AI explanation cache on sign-out so cached explanations
+    // can never be reused by a different account signing in later.
+    await clearAiResponseCache().catch(() => {});
   }
 }
 

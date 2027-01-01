@@ -1,4 +1,4 @@
-export const LOCAL_SCHEMA_VERSION = 8;
+export const LOCAL_SCHEMA_VERSION = 10;
 
 export interface LocalMigration {
   version: number;
@@ -572,6 +572,68 @@ export const LOCAL_MIGRATIONS: readonly LocalMigration[] = [
       CREATE INDEX IF NOT EXISTS history_entries_period_idx ON history_entries(owner_id, period_key);
       CREATE INDEX IF NOT EXISTS history_entries_type_idx ON history_entries(owner_id, entry_type);
       CREATE INDEX IF NOT EXISTS reading_sessions_user_book_idx ON reading_sessions(user_id, book_id, started_at DESC);
+    `,
+  },
+  {
+    version: 9,
+    sql: `
+      ALTER TABLE ai_conversations ADD COLUMN mode TEXT NOT NULL DEFAULT 'ocr_persistent';
+      ALTER TABLE ai_conversations ADD COLUMN last_page_label TEXT;
+      ALTER TABLE ai_conversations ADD COLUMN last_locator_value TEXT;
+
+      ALTER TABLE ai_messages ADD COLUMN page_label TEXT;
+      ALTER TABLE ai_messages ADD COLUMN locator_value TEXT;
+      ALTER TABLE ai_messages ADD COLUMN source_excerpt TEXT;
+
+      CREATE INDEX IF NOT EXISTS ai_conversations_book_mode_idx
+        ON ai_conversations(owner_id, book_id, mode, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS voice_transcripts_v9 (
+        id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL,
+        book_id TEXT REFERENCES books(id) ON DELETE CASCADE,
+        locator_type TEXT CHECK (locator_type IS NULL OR locator_type IN ('pdf_page', 'epub_cfi', 'physical_page')),
+        locator_value TEXT,
+        spoken_language TEXT NOT NULL CHECK (spoken_language IN ('ur', 'en', 'ar', 'auto')),
+        output_script TEXT NOT NULL CHECK (output_script IN ('urdu_script', 'roman_urdu')),
+        raw_transcript TEXT NOT NULL,
+        edited_transcript TEXT,
+        punctuated_transcript TEXT,
+        translated_text TEXT,
+        translation_direction TEXT CHECK (translation_direction IS NULL OR translation_direction IN ('ur_to_en', 'en_to_ur', 'to_en', 'to_ur', 'to_ar')),
+        asr_provider TEXT NOT NULL CHECK (asr_provider IN ('gemini')),
+        asr_model TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO voice_transcripts_v9 (
+        id, owner_id, book_id, locator_type, locator_value, spoken_language,
+        output_script, raw_transcript, edited_transcript, punctuated_transcript,
+        translated_text, translation_direction, asr_provider, asr_model,
+        created_at, updated_at
+      )
+      SELECT
+        id, owner_id, book_id, locator_type, locator_value, spoken_language,
+        output_script, raw_transcript, edited_transcript, punctuated_transcript,
+        translated_text, translation_direction, asr_provider, asr_model,
+        created_at, updated_at
+      FROM voice_transcripts;
+
+      DROP TABLE voice_transcripts;
+      ALTER TABLE voice_transcripts_v9 RENAME TO voice_transcripts;
+
+      CREATE INDEX IF NOT EXISTS voice_transcripts_owner_created_idx ON voice_transcripts(owner_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS voice_transcripts_book_idx ON voice_transcripts(owner_id, book_id, created_at DESC);
+    `,
+  },
+  {
+    version: 10,
+    sql: `
+      -- Scope AI explanation cache entries to the signed-in account (or 'local-guest').
+      -- Legacy entries default to 'local-guest' so they can never be served to a signed-in user.
+      ALTER TABLE ai_response_cache ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-guest';
+      CREATE INDEX IF NOT EXISTS ai_cache_owner_idx ON ai_response_cache(owner_id);
     `,
   },
 ];

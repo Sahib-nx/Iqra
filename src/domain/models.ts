@@ -50,7 +50,7 @@ export interface BookRecord {
   shelf: ShelfCategory;
   edition: string | null;
   totalPages: number | null;
-  sourceType: 'user_import' | 'physical_entry' | 'public_domain';
+  sourceType: 'user_import' | 'physical_entry' | 'public_domain' | 'room_shared';
   localUri: string | null;
   fileName: string | null;
   mimeType: string | null;

@@ -64,6 +64,15 @@ import {
   transferRoomOwnership,
   updateSharedLocationWithOutbox,
 } from '@/features/rooms/roomsService';
+import {
+  clearCachedSharedBook,
+  getRoomSharedBook,
+  prepareSharedRoomBookForReader,
+  removeAllRoomSharedStorageObjects,
+  shareBookFileWithRoom,
+  unshareBookFromRoom,
+  type RoomSharedBookRecord,
+} from '@/features/rooms/sharedBookService';
 import { SessionRecapComposer } from '@/features/rooms/SessionRecapComposer';
 import { RoomKnowledgeTab } from '@/features/rooms/RoomKnowledgeTab';
 import type {
@@ -96,9 +105,15 @@ export default function RoomDetailScreen(): React.JSX.Element {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Shared book local copy matching
+  // Shared book local copy matching + explicit private Storage sharing
   const [localBooks, setLocalBooks] = useState<BookWithProgress[]>([]);
   const [matchedBook, setMatchedBook] = useState<LocalBookMatch | null>(null);
+  const [sharedBookRecord, setSharedBookRecord] = useState<RoomSharedBookRecord | null>(null);
+  const [openingSharedBook, setOpeningSharedBook] = useState(false);
+  const [shareBookModalOpen, setShareBookModalOpen] = useState(false);
+  const [selectedShareBookId, setSelectedShareBookId] = useState<string | null>(null);
+  const [shareRightsConfirmed, setShareRightsConfirmed] = useState(false);
+  const [shareBookBusy, setShareBookBusy] = useState(false);
   const [linkBookOpen, setLinkBookOpen] = useState(false);
   const [importBookOpen, setImportBookOpen] = useState(false);
 
@@ -158,8 +173,18 @@ export default function RoomDetailScreen(): React.JSX.Element {
 
       if (authUser) {
         await replayPendingRoomOutbox(roomId);
-        const fresh = await fetchRoomDetail(roomId);
+        const [fresh, sharedFile] = await Promise.all([
+          fetchRoomDetail(roomId),
+          getRoomSharedBook(roomId).catch((err: unknown) => {
+            // Never swallow authorization/revocation errors
+            if (err instanceof RoomAccessDeniedError) {
+              throw err;
+            }
+            return null;
+          }),
+        ]);
         setBundle(fresh);
+        setSharedBookRecord(sharedFile);
         await refreshBookMatch(fresh.room);
         if (fresh.room.ownerId === authUser.id) {
           const inv = await listRoomInvites(roomId);
@@ -172,13 +197,16 @@ export default function RoomDetailScreen(): React.JSX.Element {
       } else {
         const cached = await getCachedRoomDetail(roomId);
         setBundle(cached);
+        setSharedBookRecord(null);
         if (cached) {
           await refreshBookMatch(cached.room);
         }
       }
     } catch (err: unknown) {
       if (err instanceof RoomAccessDeniedError) {
+        clearCachedSharedBook(roomId);
         setBundle(null);
+        setSharedBookRecord(null);
         setInvites([]);
         setMatchedBook(null);
         setError(err.message);
@@ -297,6 +325,7 @@ export default function RoomDetailScreen(): React.JSX.Element {
           onPress: () => {
             void (async () => {
               try {
+                await removeAllRoomSharedStorageObjects(roomId);
                 await deleteReadingRoom(roomId);
                 router.replace('/rooms' as never);
               } catch (err: unknown) {
@@ -351,6 +380,7 @@ export default function RoomDetailScreen(): React.JSX.Element {
         onPress: () => {
           void (async () => {
             try {
+              clearCachedSharedBook(roomId);
               await leaveReadingRoom(roomId);
               router.back();
             } catch (err: unknown) {
@@ -394,47 +424,154 @@ export default function RoomDetailScreen(): React.JSX.Element {
           </View>
 
           <AppText variant="caption" tone="muted">
-            Metadata only — book files are never uploaded or distributed automatically.
+            {sharedBookRecord
+              ? 'Shared privately with active members (5-min signed access URLs). Membership is checked online on open; your progress & notes stay private.'
+              : 'Book files are never uploaded automatically. The room owner may explicitly share one PDF/EPUB with permission.'}
           </AppText>
 
-          {matchedBook ? (
-            <View style={styles.wrapRow}>
-              <AppButton
-                label="Open Book"
-                onPress={() => router.push(`/reader/${matchedBook.book.id}` as never)}
-              />
-              <AppButton
-                label={
-                  matchedBook.matchedBy === 'fingerprint'
-                    ? 'Matched by file ID'
-                    : matchedBook.matchedBy === 'explicit_link'
-                      ? 'Change linked copy'
-                      : 'Confirm local copy'
-                }
-                variant="ghost"
-                onPress={() => setLinkBookOpen(true)}
-              />
+          {sharedBookRecord || matchedBook ? (
+            <View style={{ gap: 8 }}>
+              <View style={styles.wrapRow}>
+                {matchedBook ? (
+                  <AppButton
+                    label={sharedBookRecord ? 'Open My Copy' : 'Open Book'}
+                    onPress={() => router.push(`/reader/${matchedBook.book.id}` as never)}
+                  />
+                ) : null}
+                {sharedBookRecord ? (
+                  <AppButton
+                    label={openingSharedBook ? 'Opening…' : 'Open Shared File'}
+                    variant={matchedBook ? 'secondary' : 'primary'}
+                    loading={openingSharedBook}
+                    onPress={() => {
+                      setOpeningSharedBook(true);
+                      setError(null);
+                      void (async () => {
+                        try {
+                          const prepared = await prepareSharedRoomBookForReader({ roomId });
+                          router.push(`/reader/${prepared.readerBookId}` as never);
+                        } catch (err: unknown) {
+                          setError(
+                            err instanceof Error
+                              ? err.message
+                              : 'Could not open shared book. Check your connection and retry.'
+                          );
+                        } finally {
+                          setOpeningSharedBook(false);
+                        }
+                      })();
+                    }}
+                  />
+                ) : null}
+                {isOwner ? (
+                  <AppButton
+                    label="Share Book with Room"
+                    variant="secondary"
+                    onPress={() => {
+                      const shareable = localBooks.filter(
+                        (b) => b.format === 'pdf' || b.format === 'epub'
+                      );
+                      setSelectedShareBookId(
+                        matchedBook && matchedBook.book.format !== 'physical'
+                          ? matchedBook.book.id
+                          : shareable[0]?.id ?? null
+                      );
+                      setShareRightsConfirmed(false);
+                      setShareBookModalOpen(true);
+                    }}
+                  />
+                ) : null}
+                {isOwner && sharedBookRecord ? (
+                  <AppButton
+                    label="Unshare File"
+                    variant="ghost"
+                    onPress={() => {
+                      Alert.alert(
+                        'Unshare Room Book File?',
+                        'Members will immediately lose access to the shared file. Your personal library copy and notes remain untouched.',
+                        [
+                          { text: 'Cancel', style: 'cancel' },
+                          {
+                            text: 'Unshare',
+                            style: 'destructive',
+                            onPress: () => {
+                              void (async () => {
+                                try {
+                                  await unshareBookFromRoom(roomId);
+                                  setSharedBookRecord(null);
+                                  setNotice('Shared book file removed from this room.');
+                                } catch (err: unknown) {
+                                  setError(
+                                    err instanceof Error ? err.message : 'Could not unshare file.'
+                                  );
+                                }
+                              })();
+                            },
+                          },
+                        ]
+                      );
+                    }}
+                  />
+                ) : null}
+                {matchedBook ? (
+                  <AppButton
+                    label={
+                      matchedBook.matchedBy === 'fingerprint'
+                        ? 'Matched by file ID'
+                        : matchedBook.matchedBy === 'explicit_link'
+                          ? 'Change linked copy'
+                          : 'Confirm local copy'
+                    }
+                    variant="ghost"
+                    onPress={() => setLinkBookOpen(true)}
+                  />
+                ) : null}
+              </View>
+              {sharedBookRecord ? (
+                <AppText variant="caption" tone="accent">
+                  Shared file ready: {sharedBookRecord.fileName} (
+                  {(sharedBookRecord.sizeBytes / (1024 * 1024)).toFixed(1)} MB)
+                </AppText>
+              ) : null}
             </View>
           ) : (
             <View style={{ gap: 8 }}>
               <AppText variant="caption" tone="warning">
-                No matching copy found on this device. Import or link your own copy to open it
-                inside the reader.
+                No shared file yet and no matching copy found on this device.
               </AppText>
               <View style={styles.wrapRow}>
+                {isOwner ? (
+                  <AppButton
+                    label="Share Book with Room"
+                    onPress={() => {
+                      const shareable = localBooks.filter(
+                        (b) => b.format === 'pdf' || b.format === 'epub'
+                      );
+                      setSelectedShareBookId(shareable[0]?.id ?? null);
+                      setShareRightsConfirmed(false);
+                      setShareBookModalOpen(true);
+                    }}
+                  />
+                ) : null}
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => setImportBookOpen(true)}
                   style={[
                     styles.chipBtn,
                     {
-                      backgroundColor: theme.colors.accent,
+                      backgroundColor: isOwner ? theme.colors.surfaceSubtle : theme.colors.accent,
+                      borderWidth: isOwner ? 1 : 0,
+                      borderColor: theme.colors.borderStrong,
                       borderRadius: theme.radii.md,
                     },
                   ]}
                 >
-                  <FileUp size={15} color={theme.colors.onAccent} strokeWidth={1.75} />
-                  <AppText variant="caption" tone="onAccent">
+                  <FileUp
+                    size={15}
+                    color={isOwner ? theme.colors.textPrimary : theme.colors.onAccent}
+                    strokeWidth={1.75}
+                  />
+                  <AppText variant="caption" tone={isOwner ? 'primary' : 'onAccent'}>
                     Import Copy
                   </AppText>
                 </Pressable>
@@ -1033,6 +1170,140 @@ export default function RoomDetailScreen(): React.JSX.Element {
           })();
         }}
       />
+
+      {/* Explicit owner-only Share Book with Room modal (private Storage + permission confirmation) */}
+      <Modal
+        visible={shareBookModalOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShareBookModalOpen(false)}
+      >
+        <View style={styles.backdrop}>
+          <View
+            style={[
+              styles.sheet,
+              { backgroundColor: theme.colors.surface, borderTopColor: theme.colors.border },
+            ]}
+          >
+            <View style={[styles.header, { borderBottomColor: theme.colors.border }]}>
+              <AppText variant="heading" style={{ flex: 1 }}>
+                Share Book with Room
+              </AppText>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close share book modal"
+                onPress={() => setShareBookModalOpen(false)}
+                style={styles.iconBtn}
+              >
+                <X size={20} color={theme.colors.textPrimary} strokeWidth={1.75} />
+              </Pressable>
+            </View>
+            <ScrollView contentContainerStyle={{ padding: theme.spacing.lg, gap: theme.spacing.md }}>
+              <AppText variant="caption" tone="secondary">
+                Select ONE PDF or EPUB from your library to upload to this room&apos;s private
+                encrypted storage. Only active room members can read it via short-lived access
+                links. Up to 100 MB per shared room file.
+              </AppText>
+
+              {localBooks.filter((b) => b.format === 'pdf' || b.format === 'epub').length === 0 ? (
+                <AppText variant="bodySmall" tone="muted">
+                  No PDF or EPUB books in your local library yet. Import one first.
+                </AppText>
+              ) : (
+                localBooks
+                  .filter((b) => b.format === 'pdf' || b.format === 'epub')
+                  .map((b) => (
+                    <Pressable
+                      key={b.id}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected: selectedShareBookId === b.id }}
+                      onPress={() => setSelectedShareBookId(b.id)}
+                      style={[
+                        styles.notePick,
+                        {
+                          backgroundColor: theme.colors.surfaceSubtle,
+                          borderColor:
+                            selectedShareBookId === b.id
+                              ? theme.colors.accent
+                              : theme.colors.border,
+                          borderRadius: theme.radii.md,
+                        },
+                      ]}
+                    >
+                      <AppText variant="label">{b.title}</AppText>
+                      <AppText variant="caption" tone="muted">
+                        {b.format.toUpperCase()}
+                        {b.sizeBytes
+                          ? ` · ${(b.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                          : ''}
+                        {b.author ? ` · ${b.author}` : ''}
+                      </AppText>
+                    </Pressable>
+                  ))
+              )}
+
+              <Pressable
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: shareRightsConfirmed }}
+                onPress={() => setShareRightsConfirmed((v) => !v)}
+                style={[
+                  styles.notePick,
+                  {
+                    borderColor: shareRightsConfirmed
+                      ? theme.colors.accent
+                      : theme.colors.borderStrong,
+                    backgroundColor: shareRightsConfirmed
+                      ? theme.colors.accentSubtle
+                      : theme.colors.surfaceSubtle,
+                    borderRadius: theme.radii.sm,
+                  },
+                ]}
+              >
+                <AppText variant="caption" tone={shareRightsConfirmed ? 'accent' : 'secondary'}>
+                  {shareRightsConfirmed ? '✓ ' : '○ '}I confirm I have permission or rights to share
+                  this selected file with active members of this private room.
+                </AppText>
+              </Pressable>
+
+              <AppButton
+                label={shareBookBusy ? 'Uploading privately…' : 'Upload & Share File'}
+                loading={shareBookBusy}
+                disabled={!selectedShareBookId || !shareRightsConfirmed || shareBookBusy}
+                onPress={() => {
+                  const chosen = localBooks.find((b) => b.id === selectedShareBookId);
+                  if (!chosen) return;
+                  setShareBookBusy(true);
+                  setError(null);
+                  void (async () => {
+                    try {
+                      const res = await shareBookFileWithRoom({
+                        roomId,
+                        book: chosen,
+                        rightsConfirmed: shareRightsConfirmed,
+                      });
+                      setSharedBookRecord(res.sharedBook);
+                      setShareBookModalOpen(false);
+                      setNotice(
+                        res.deduplicated
+                          ? 'This exact file is already shared with the room.'
+                          : 'Shared book file uploaded privately for active members.'
+                      );
+                    } catch (err: unknown) {
+                      setError(
+                        err instanceof Error
+                          ? err.message
+                          : 'Upload failed. Check your connection and retry.'
+                      );
+                    } finally {
+                      setShareBookBusy(false);
+                    }
+                  })();
+                }}
+              />
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
 
       {/* Link existing local library book modal */}
       <Modal

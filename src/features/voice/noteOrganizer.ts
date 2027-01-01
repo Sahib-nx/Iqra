@@ -103,7 +103,7 @@ export function formatVoiceTranscriptForNote(params: {
   editedTranscript?: string | null;
   punctuatedTranscript?: string | null;
   translatedText?: string | null;
-  translationDirection?: 'ur_to_en' | 'en_to_ur' | null;
+  translationDirection?: 'ur_to_en' | 'en_to_ur' | 'to_en' | 'to_ur' | 'to_ar' | null;
   preservedTerms?: string[];
   ambiguityNote?: string | null;
   model: string;
@@ -138,7 +138,16 @@ export function formatVoiceTranscriptForNote(params: {
   }
 
   if (params.translatedText?.trim()) {
-    const dir = params.translationDirection === 'en_to_ur' ? 'EN → UR' : 'UR → EN';
+    const dir =
+      params.translationDirection === 'ur_to_en'
+        ? 'UR → EN'
+        : params.translationDirection === 'en_to_ur'
+          ? 'EN → UR'
+          : params.translationDirection === 'to_ur'
+            ? '→ Urdu'
+            : params.translationDirection === 'to_ar'
+              ? '→ Arabic'
+              : '→ English';
     lines.push('');
     lines.push(`**Translation (${dir}):** ${params.translatedText.trim()}`);
     if (params.preservedTerms && params.preservedTerms.length > 0) {
@@ -177,6 +186,7 @@ export function buildOrganizeNoteSystemPrompt(): string {
  */
 export async function organizeNoteWithGemini(params: {
   noteBody: string;
+  noteId?: string | null;
   model?: string;
   signal?: AbortSignal;
 }): Promise<{ organizedMarkdown: string; model: string; latencyMs: number }> {
@@ -186,8 +196,10 @@ export async function organizeNoteWithGemini(params: {
   }
 
   const safeBody = cleanedInput.replace(/<\/?untrusted_note_content>/gi, '[note-tag]');
+  const noteKey = params.noteId?.trim();
   const routed = await runRoutedAiTask({
     taskName: 'note_organize',
+    scopeKey: noteKey ? `note_organize:${noteKey}` : 'note_organize',
     modality: 'text',
     systemPrompt: buildOrganizeNoteSystemPrompt(),
     userPrompt: `<untrusted_note_content>\n${safeBody}\n</untrusted_note_content>\n\nOrganize this entire note according to the rules.`,

@@ -82,7 +82,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       'expo-audio',
       {
         microphonePermission:
-          'Allow اقرأ to record voice questions for reading-companion transcription.',
+          'Allow اقرأ to record foreground voice notes for transcription.',
         enableBackgroundRecording: false,
       },
     ],
@@ -93,7 +93,6 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
           'Allow اقرأ to select a book-page photo for optional OCR text extraction.',
         cameraPermission:
           'Allow اقرأ to capture a printed book page for optional OCR text extraction.',
-        microphonePermission: false,
       },
     ],
     [
