@@ -10,6 +10,7 @@ import {
   inspectApkArchive,
   installApkViaPackageInstaller,
   openUnknownSourcesSettings,
+  sha256LocalFile,
   type ApkArchiveInfo,
   type PackageInstallResult,
 } from '../../modules/iqra-installer/src';
@@ -18,6 +19,9 @@ import type { DistributionMode } from '@/core/env';
 export const EXPECTED_ANDROID_PACKAGE_ID = 'com.iqra.app';
 export const MAX_APK_BYTES = 150 * 1024 * 1024; // 150 MB hard safety cap
 export const UPDATE_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours throttle
+export const MANIFEST_FETCH_TIMEOUT_MS = 25_000;
+export const MANIFEST_FETCH_MAX_RETRIES = 1;
+export const MANIFEST_FETCH_RETRY_DELAY_MS = 800;
 
 /**
  * Default trusted HTTPS origins for GitHub Releases manifests and signed APK redirects.
@@ -321,36 +325,87 @@ export function resolveUpdateAction(params: {
   };
 }
 
+export interface FetchManifestOptions {
+  timeoutMs?: number;
+  maxRetries?: number;
+  retryDelayMs?: number;
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!err) return false;
+  if (
+    typeof err === 'object' &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /abort|cancel(l)?ed|timed?\s*out/i.test(msg);
+}
+
+function isNonRetryableManifestError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /redirect rejected|must use HTTPS|HTTP 4\d\d|missing required|empty or malformed|invalid channel/i.test(
+    msg
+  );
+}
+
+function delayMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Fetches update manifest enforcing HTTPS, trusted origins, AND final redirect URL validation.
+ * Uses a generous timeout (25s) and one bounded retry for high-latency mobile data connections.
  */
 export async function fetchUpdateManifest(
   manifestUrl: string,
-  trustedOrigins?: readonly string[]
+  trustedOrigins?: readonly string[],
+  options?: FetchManifestOptions
 ): Promise<UpdateManifest> {
   if (!isTrustedHttpsUrl(manifestUrl, trustedOrigins)) {
     throw new Error('Update manifest URL must use HTTPS on a trusted origin.');
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12_000);
-  try {
-    const res = await fetch(manifestUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (res.url && !isTrustedHttpsUrl(res.url, trustedOrigins)) {
-      throw new Error('Update manifest redirect rejected: untrusted or non-HTTPS destination.');
+  const timeoutMs = options?.timeoutMs ?? MANIFEST_FETCH_TIMEOUT_MS;
+  const maxRetries = options?.maxRetries ?? MANIFEST_FETCH_MAX_RETRIES;
+  const retryDelay = options?.retryDelayMs ?? MANIFEST_FETCH_RETRY_DELAY_MS;
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(manifestUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (res.url && !isTrustedHttpsUrl(res.url, trustedOrigins)) {
+        throw new Error('Update manifest redirect rejected: untrusted or non-HTTPS destination.');
+      }
+      if (!res.ok) {
+        throw new Error(`Update server returned HTTP ${res.status}.`);
+      }
+      const json = (await res.json()) as unknown;
+      return validateUpdateManifest(json);
+    } catch (err: unknown) {
+      lastError = err;
+      if (isNonRetryableManifestError(err) || attempt >= maxRetries) {
+        break;
+      }
+      await delayMs(retryDelay);
+    } finally {
+      clearTimeout(timer);
     }
-    if (!res.ok) {
-      throw new Error(`Update server returned HTTP ${res.status}.`);
-    }
-    const json = (await res.json()) as unknown;
-    return validateUpdateManifest(json);
-  } finally {
-    clearTimeout(timer);
   }
+
+  if (isAbortOrTimeoutError(lastError)) {
+    throw new Error('Update check timed out — check your mobile data connection or try Wi-Fi.');
+  }
+  throw lastError instanceof Error ? lastError : new Error('Unable to reach the update server.');
 }
 
 /**
@@ -539,8 +594,15 @@ export function downloadAndVerifyApk(params: {
     const digestFn =
       params.computeFileSha256 ??
       (async (f: File): Promise<string> => {
-        const b64 = await f.base64();
-        return Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, b64);
+        const nativeDigest = await sha256LocalFile(f.uri);
+        if (nativeDigest) {
+          return nativeDigest.toLowerCase();
+        }
+        const rawBytes = await f.bytes();
+        const digestBuffer = await Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, rawBytes);
+        return Array.from(new Uint8Array(digestBuffer), (b) =>
+          b.toString(16).padStart(2, '0')
+        ).join('');
       });
 
     const actualSha256 = await digestFn(completed);

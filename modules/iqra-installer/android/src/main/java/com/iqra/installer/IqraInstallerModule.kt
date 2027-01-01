@@ -61,6 +61,22 @@ class IqraInstallerModule : Module() {
       extractSignerSha256(info)
     }
 
+    AsyncFunction("sha256File") { fileUri: String ->
+      val file = resolveLocalFile(fileUri)
+      require(file.exists() && file.length() > 0L) { "APK file does not exist or is empty." }
+
+      val digest = MessageDigest.getInstance("SHA-256")
+      FileInputStream(file).use { input ->
+        val buf = ByteArray(64 * 1024)
+        var read = input.read(buf)
+        while (read != -1) {
+          digest.update(buf, 0, read)
+          read = input.read(buf)
+        }
+      }
+      digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     AsyncFunction("inspectApk") { fileUri: String ->
       val file = resolveLocalFile(fileUri)
       require(file.exists() && file.length() > 0L) { "APK file does not exist or is empty." }

@@ -42,7 +42,6 @@ export function UpdatePromptBanner({
     if (!shouldRunAutoUpdateCheck({ lastCheckedAtMs: lastCheckRef.current, nowMs: now })) {
       return;
     }
-    lastCheckRef.current = now;
 
     try {
       const config = getPublicAppConfig();
@@ -53,10 +52,12 @@ export function UpdatePromptBanner({
           // Silent background check via EAS Update — no popup, applies on next restart
           await stageCompatibleOtaSilently().catch(() => {});
         }
+        lastCheckRef.current = now;
         return;
       }
 
       const manifest = await fetchUpdateManifest(installed.manifestUrl, installed.trustedOrigins);
+      lastCheckRef.current = now;
       const decision = resolveUpdateAction({
         installedVersionCode: installed.versionCode,
         installedRuntimeVersion: runtime.runtimeVersion,

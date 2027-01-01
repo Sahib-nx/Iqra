@@ -63,6 +63,7 @@ jest.mock('../modules/iqra-installer/src', () => ({
   canRequestPackageInstalls: jest.fn(async () => true),
   openUnknownSourcesSettings: jest.fn(async () => true),
   getInstalledSignerSha256: () => mockGetInstalledSignerSha256(),
+  sha256LocalFile: jest.fn(async () => null),
   inspectApkArchive: (uri: string) => mockInspectApkArchive(uri),
   installApkViaPackageInstaller: (uri: string) => mockInstallApkSession(uri),
 }));

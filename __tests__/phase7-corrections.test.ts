@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Platform } from 'react-native';
 import {
   downloadAndVerifyApk,
@@ -25,12 +26,15 @@ import {
 } from '@/services/accountDataService';
 
 const mockFileDelete = jest.fn();
+const mockFileBase64 = jest.fn(async () => 'AAAA');
+const mockFileBytes = jest.fn(async () => new Uint8Array([0x50, 0x4b, 0x03, 0x04]));
 const mockDownloadAsync = jest.fn();
 const mockPauseAsync = jest.fn(async () => undefined);
 const mockResumeAsync = jest.fn(async () => null);
 const mockTaskCancel = jest.fn();
 const mockCanRequestInstalls = jest.fn(async () => true);
 const mockGetInstalledSigner = jest.fn<Promise<string | null>, []>(async () => null);
+const mockSha256LocalFile = jest.fn<Promise<string | null>, [string]>(async () => null);
 const mockInspectApk = jest.fn();
 const mockInstallSession = jest.fn();
 const mockCheckOta = jest.fn();
@@ -57,7 +61,10 @@ jest.mock('expo-file-system', () => {
       mockFileDelete(this.uri);
     }
     async base64() {
-      return 'AAAA';
+      return mockFileBase64();
+    }
+    async bytes() {
+      return mockFileBytes();
     }
     static createDownloadTask(_url: string, _dest: MockFile, _opts?: unknown) {
       return {
@@ -75,10 +82,24 @@ jest.mock('expo-file-system', () => {
   };
 });
 
+jest.mock('expo-crypto', () => ({
+  CryptoDigestAlgorithm: { SHA256: 'SHA-256' },
+  digest: async (_alg: string, data: Uint8Array) => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const nodeCrypto = require('node:crypto') as typeof import('node:crypto');
+    const h = nodeCrypto.createHash('sha256').update(data).digest();
+    return h.buffer.slice(h.byteOffset, h.byteOffset + h.byteLength);
+  },
+  digestStringAsync: jest.fn(async () => {
+    throw new Error('APK integrity verification must hash raw bytes, never base64 strings');
+  }),
+}));
+
 jest.mock('../modules/iqra-installer/src', () => ({
   canRequestPackageInstalls: () => mockCanRequestInstalls(),
   openUnknownSourcesSettings: jest.fn(async () => true),
   getInstalledSignerSha256: () => mockGetInstalledSigner(),
+  sha256LocalFile: (uri: string) => mockSha256LocalFile(uri),
   inspectApkArchive: (uri: string) => mockInspectApk(uri),
   installApkViaPackageInstaller: (uri: string) => mockInstallSession(uri),
 }));
@@ -230,6 +251,113 @@ describe('Phase 7 Release-Readiness — Hardened APK & Silent OTA Updater', () =
     await expect(cancelled.promise).rejects.toThrow(/cancelled/i);
     expect(mockTaskCancel).toHaveBeenCalledTimes(1);
     expect(mockFileDelete).toHaveBeenCalled();
+  });
+
+  it('hashes raw APK bytes via native streaming sha256File or bytes() fallback, never base64()', async () => {
+    const rawApk = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xde, 0xad, 0xbe, 0xef]);
+    const rawSha = crypto.createHash('sha256').update(rawApk).digest('hex');
+
+    // 1) Native streaming SHA-256 preferred (zero JS RAM)
+    mockSha256LocalFile.mockResolvedValueOnce(rawSha);
+    mockDownloadAsync.mockResolvedValueOnce({
+      uri: 'file:///cache/native.apk',
+      size: rawApk.byteLength,
+      bytes: mockFileBytes,
+      base64: mockFileBase64,
+      delete: () => mockFileDelete('file:///cache/native.apk'),
+    });
+    const nativeRes = await downloadAndVerifyApk({
+      apkUrl: 'https://updates.iqra.app/native.apk',
+      expectedSha256: rawSha,
+      trustedOrigins: TRUSTED,
+    }).promise;
+    expect(nativeRes.sha256).toBe(rawSha);
+    expect(mockSha256LocalFile).toHaveBeenCalledWith('file:///cache/native.apk');
+    expect(mockFileBase64).not.toHaveBeenCalled();
+    expect(mockFileBytes).not.toHaveBeenCalled();
+
+    // 2) Fallback when native module unavailable hashes raw bytes(), NEVER base64()
+    mockSha256LocalFile.mockResolvedValueOnce(null);
+    mockFileBytes.mockResolvedValueOnce(rawApk);
+    mockDownloadAsync.mockResolvedValueOnce({
+      uri: 'file:///cache/fallback.apk',
+      size: rawApk.byteLength,
+      bytes: mockFileBytes,
+      base64: mockFileBase64,
+      delete: () => mockFileDelete('file:///cache/fallback.apk'),
+    });
+    const fallbackRes = await downloadAndVerifyApk({
+      apkUrl: 'https://updates.iqra.app/fallback.apk',
+      expectedSha256: rawSha,
+      trustedOrigins: TRUSTED,
+    }).promise;
+    expect(fallbackRes.sha256).toBe(rawSha);
+    expect(mockFileBytes).toHaveBeenCalledTimes(1);
+    expect(mockFileBase64).not.toHaveBeenCalled();
+  });
+
+  it('retries once on mobile-data timeout/abort and shows a friendly timeout error', async () => {
+    const origFetch = global.fetch;
+    const validManifest = {
+      versionName: '0.2.0',
+      versionCode: 2,
+      runtimeVersion: 'fp-1111',
+    };
+
+    try {
+      // Transient cancel/timeout followed by success on retry
+      const retryFetch = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('Fetch request has been cancelled'))
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          url: 'https://updates.iqra.app/manifest.json',
+          json: async () => validManifest,
+        });
+      global.fetch = retryFetch as unknown as typeof fetch;
+
+      const recovered = await fetchUpdateManifest(
+        'https://updates.iqra.app/manifest.json',
+        TRUSTED,
+        { timeoutMs: 200, maxRetries: 1, retryDelayMs: 0 }
+      );
+      expect(recovered.versionCode).toBe(2);
+      expect(retryFetch).toHaveBeenCalledTimes(2);
+
+      // Persistent abort surfaces clear mobile-data timeout message
+      const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      const failFetch = jest.fn().mockRejectedValue(abortErr);
+      global.fetch = failFetch as unknown as typeof fetch;
+
+      await expect(
+        fetchUpdateManifest('https://updates.iqra.app/manifest.json', TRUSTED, {
+          timeoutMs: 200,
+          maxRetries: 1,
+          retryDelayMs: 0,
+        })
+      ).rejects.toThrow(/timed out.*mobile data/i);
+      expect(failFetch).toHaveBeenCalledTimes(2);
+
+      // HTTP 404 does NOT retry
+      const notFoundFetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 404,
+        url: 'https://updates.iqra.app/manifest.json',
+      });
+      global.fetch = notFoundFetch as unknown as typeof fetch;
+
+      await expect(
+        fetchUpdateManifest('https://updates.iqra.app/manifest.json', TRUSTED, {
+          timeoutMs: 200,
+          maxRetries: 1,
+          retryDelayMs: 0,
+        })
+      ).rejects.toThrow(/HTTP 404/);
+      expect(notFoundFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      global.fetch = origFetch;
+    }
   });
 
   it('verifies unknown-sources permission, archive signer/package/version, and surfaces installer failure', async () => {

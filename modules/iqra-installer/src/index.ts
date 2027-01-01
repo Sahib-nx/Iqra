@@ -29,6 +29,7 @@ interface NativeIqraInstaller {
   canRequestPackageInstalls(): Promise<boolean>;
   openUnknownSourcesSettings(): Promise<boolean>;
   getInstalledSignerSha256(): Promise<string | null>;
+  sha256File(fileUri: string): Promise<string>;
   inspectApk(fileUri: string): Promise<ApkArchiveInfo>;
   installApkWithSession(fileUri: string): Promise<PackageInstallResult>;
 }
@@ -52,6 +53,11 @@ export async function openUnknownSourcesSettings(): Promise<boolean> {
 export async function getInstalledSignerSha256(): Promise<string | null> {
   if (!nativeModule) return null;
   return nativeModule.getInstalledSignerSha256();
+}
+
+export async function sha256LocalFile(fileUri: string): Promise<string | null> {
+  if (!nativeModule) return null;
+  return nativeModule.sha256File(fileUri);
 }
 
 export async function inspectApkArchive(fileUri: string): Promise<ApkArchiveInfo | null> {
