@@ -1,32 +1,37 @@
-import { Literata_400Regular } from '@expo-google-fonts/literata/400Regular';
-import { Literata_600SemiBold } from '@expo-google-fonts/literata/600SemiBold';
-import { SourceSans3_400Regular } from '@expo-google-fonts/source-sans-3/400Regular';
-import { SourceSans3_600SemiBold } from '@expo-google-fonts/source-sans-3/600SemiBold';
-import { IBMPlexSansArabic_400Regular } from '@expo-google-fonts/ibm-plex-sans-arabic/400Regular';
-import { IBMPlexSansArabic_600SemiBold } from '@expo-google-fonts/ibm-plex-sans-arabic/600SemiBold';
 import { Amiri_400Regular } from '@expo-google-fonts/amiri/400Regular';
 import { Amiri_700Bold } from '@expo-google-fonts/amiri/700Bold';
-import { NotoNastaliqUrdu_400Regular } from '@expo-google-fonts/noto-nastaliq-urdu/400Regular';
-import { NotoNastaliqUrdu_700Bold } from '@expo-google-fonts/noto-nastaliq-urdu/700Bold';
+import { IBMPlexSansArabic_400Regular } from '@expo-google-fonts/ibm-plex-sans-arabic/400Regular';
+import { IBMPlexSansArabic_600SemiBold } from '@expo-google-fonts/ibm-plex-sans-arabic/600SemiBold';
+import { Inter_400Regular } from '@expo-google-fonts/inter/400Regular';
+import { Inter_500Medium } from '@expo-google-fonts/inter/500Medium';
+import { Inter_600SemiBold } from '@expo-google-fonts/inter/600SemiBold';
+import { Literata_400Regular } from '@expo-google-fonts/literata/400Regular';
+import { Literata_600SemiBold } from '@expo-google-fonts/literata/600SemiBold';
 import { NotoNaskhArabic_400Regular } from '@expo-google-fonts/noto-naskh-arabic/400Regular';
 import { NotoNaskhArabic_700Bold } from '@expo-google-fonts/noto-naskh-arabic/700Bold';
+import { NotoNastaliqUrdu_400Regular } from '@expo-google-fonts/noto-nastaliq-urdu/400Regular';
+import { NotoNastaliqUrdu_700Bold } from '@expo-google-fonts/noto-nastaliq-urdu/700Bold';
 
 import type { UrduScriptPreference } from '@/domain/models';
 import type { SupportedLanguage } from './rtl';
 
 /**
- * Only the 12 minimal static weights required by DESIGN.md (~3.4 MB total).
- * Subpath imports ensure Metro does not bundle unused font weights.
+ * Official اقرأ (Iqra) Brand Identity System font map:
+ * - Reading: Amiri (Arabic) / Literata (English/Latin)
+ * - UI: IBM Plex Sans Arabic (Arabic/Urdu UI) / Inter (English/Latin UI)
+ * - Reader Urdu script options (preserved): Noto Nastaliq Urdu (default) / Noto Naskh Arabic
+ * Subpath imports ensure Metro bundles only the exact static weights listed here.
  */
 export const IQRA_FONT_MAP = {
-  Literata_400Regular,
-  Literata_600SemiBold,
-  SourceSans3_400Regular,
-  SourceSans3_600SemiBold,
-  IBMPlexSansArabic_400Regular,
-  IBMPlexSansArabic_600SemiBold,
   Amiri_400Regular,
   Amiri_700Bold,
+  Literata_400Regular,
+  Literata_600SemiBold,
+  IBMPlexSansArabic_400Regular,
+  IBMPlexSansArabic_600SemiBold,
+  Inter_400Regular,
+  Inter_500Medium,
+  Inter_600SemiBold,
   NotoNastaliqUrdu_400Regular,
   NotoNastaliqUrdu_700Bold,
   NotoNaskhArabic_400Regular,
@@ -67,5 +72,5 @@ export function resolveFontFamily(params: {
     return bold ? 'Literata_600SemiBold' : 'Literata_400Regular';
   }
 
-  return bold ? 'SourceSans3_600SemiBold' : 'SourceSans3_400Regular';
+  return bold ? 'Inter_600SemiBold' : 'Inter_400Regular';
 }

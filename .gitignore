@@ -11,10 +11,15 @@ expo-env.d.ts
 /ios
 /android
 .kotlin/
+.gradle/
+**/build/
 *.orig.*
 *.apk
 *.aab
 *.ipa
+
+# Supabase CLI local temp state
+supabase/.temp/
 
 # Signing credentials & keys (NEVER commit)
 *.jks
@@ -29,6 +34,7 @@ GoogleService-Info.plist
 
 # Environment variables (NEVER commit real secrets)
 .env
+.env.local
 .env.*
 !.env.example
 

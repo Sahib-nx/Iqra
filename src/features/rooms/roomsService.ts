@@ -176,12 +176,35 @@ function mapRecap(row: Record<string, unknown>): RoomSessionRecap {
   };
 }
 
+export function isInvalidSessionError(message: string | undefined): boolean {
+  if (!message) return false;
+  return /invalid refresh token|refresh token not found|jwt expired|session not found|invalid_grant|user not found|sub claim/i.test(
+    message
+  );
+}
+
+/**
+ * Restores the current authenticated user from the persisted Supabase session FIRST
+ * (`getSession()`), so cold restarts and offline reopens preserve authentication and
+ * refresh expired access tokens automatically without falsely logging the user out.
+ */
 export async function getCurrentAuthUser(): Promise<{ id: string; email: string } | null> {
   const client = getSupabaseClient();
   if (!client) return null;
-  const { data } = await client.auth.getUser();
-  if (!data.user) return null;
-  return { id: data.user.id, email: data.user.email ?? 'Member' };
+
+  const { data: sessionData, error: sessionError } = await client.auth.getSession();
+  const session = sessionData?.session ?? null;
+
+  if (session?.user) {
+    return { id: session.user.id, email: session.user.email ?? 'Member' };
+  }
+
+  // Only treat an explicit invalid/revoked refresh token as signed-out.
+  if (sessionError && isInvalidSessionError(sessionError.message)) {
+    return null;
+  }
+
+  return null;
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<void> {

@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { Slot, usePathname, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -9,6 +9,7 @@ import { QueryClientProvider } from '@tanstack/react-query';
 
 import { AdaptiveNavigation } from '@/components/AdaptiveNavigation';
 import { AppErrorBoundary } from '@/components/AppErrorBoundary';
+import { IqraSplashOverlay } from '@/components/brand';
 import { UpdatePromptBanner } from '@/components/UpdatePromptBanner';
 import { perf } from '@/core/perf';
 import {
@@ -17,6 +18,7 @@ import {
   setCrashReportSink,
 } from '@/core/telemetry';
 import { loadTelemetryOptIn } from '@/data/sqlite/repositories';
+import { hydrateAuthSession } from '@/data/supabase/client';
 import { queryClient } from '@/data/queryClient';
 import { resolveRouteKey, type PrimaryNavItem } from '@/navigation/routes';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
@@ -43,6 +45,7 @@ function AppShell(): React.JSX.Element {
     void loadTelemetryOptIn()
       .then((optedIn) => setAnalyticsOptIn(optedIn))
       .catch(() => setAnalyticsOptIn(false));
+    void hydrateAuthSession();
     void hydratePrefs();
   }, [hydratePrefs]);
 
@@ -90,6 +93,16 @@ function AppShell(): React.JSX.Element {
 
 export default function RootLayout(): React.JSX.Element {
   const [fontsLoaded, fontError] = useFonts(IQRA_FONT_MAP);
+  const prefsHydrated = usePreferencesStore((s) => s.hydrated);
+  const [splashTimedOut, setSplashTimedOut] = useState(false);
+
+  const appReady = ((fontsLoaded || Boolean(fontError)) && prefsHydrated) || splashTimedOut;
+
+  // Safety guard: never allow splash screen to remain stuck indefinitely.
+  useEffect(() => {
+    const timer = setTimeout(() => setSplashTimedOut(true), 2500);
+    return () => clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     if (fontsLoaded || fontError) {
@@ -103,6 +116,7 @@ export default function RootLayout(): React.JSX.Element {
         <ThemeProvider fontsLoaded={fontsLoaded && !fontError}>
           <AppErrorBoundary>
             <AppShell />
+            <IqraSplashOverlay visible={!appReady} />
           </AppErrorBoundary>
         </ThemeProvider>
       </SafeAreaProvider>

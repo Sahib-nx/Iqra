@@ -8,6 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AddBookModal } from '@/components/AddBookModal';
 import { AppButton } from '@/components/AppButton';
 import { AppText } from '@/components/AppText';
+import { IqraWordmark } from '@/components/brand';
 import { SkeletonBlock } from '@/components/SkeletonBlock';
 import { deleteBook, listBooks } from '@/data/sqlite/repositories';
 import { SHELF_CATEGORIES, type BookWithProgress, type ShelfCategory } from '@/domain/models';
@@ -92,10 +93,15 @@ export default function LibraryScreen(): React.JSX.Element {
       >
         {/* Header */}
         <View style={styles.headerRow}>
-          <View style={{ flex: 1 }}>
-            <AppText variant="title" accessibilityRole="header">
-              Library
-            </AppText>
+          <View style={{ flex: 1, gap: 2 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              {layout.navigationMode === 'bottom-tabs' ? (
+                <IqraWordmark variant="compact" size={24} />
+              ) : null}
+              <AppText variant="title" accessibilityRole="header">
+                Library
+              </AppText>
+            </View>
             <AppText variant="caption" tone="offline">
               Stored locally · Offline ready
             </AppText>

@@ -54,7 +54,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     package: 'com.iqra.app',
     versionCode: ANDROID_VERSION_CODE,
     adaptiveIcon: {
-      backgroundColor: '#F6F2E9',
+      backgroundColor: '#0A3A2A',
       foregroundImage: './assets/images/android-icon-foreground.png',
       backgroundImage: './assets/images/android-icon-background.png',
       monochromeImage: './assets/images/android-icon-monochrome.png',
@@ -97,11 +97,39 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       },
     ],
     [
+      'expo-build-properties',
+      {
+        android: {
+          // Drop emulator-only x86/x86_64 ABIs (~51.06 MB measured on v0.1.0-code1 APK)
+          // while preserving both modern 64-bit and legacy 32-bit Android phones/tablets.
+          buildArchs: APP_ENV === 'development' ? ['arm64-v8a', 'armeabi-v7a', 'x86_64'] : ['arm64-v8a', 'armeabi-v7a'],
+          // Enable R8 code shrinking and unused Android resource removal in release builds.
+          enableMinifyInReleaseBuilds: true,
+          enableShrinkResourcesInReleaseBuilds: true,
+          // Keep direct APK downloads compact (~25 MB native + ~3.8 MB JS bundle savings measured);
+          // Google Play AAB builds keep uncompressed modern packaging because Play compresses & splits per ABI.
+          useLegacyPackaging: DISTRIBUTION_MODE === 'direct',
+          enableBundleCompression: DISTRIBUTION_MODE === 'direct',
+          // Iqra does not render animated GIFs; keep WebP enabled for photos/OCR.
+          gifEnabled: false,
+          webpEnabled: true,
+          // Disable network inspector hook in release builds for size and privacy.
+          networkInspector: APP_ENV === 'development',
+          // Protect our local PackageInstaller Expo module from R8 reflection stripping.
+          extraProguardRules: '-keep class com.iqra.installer.** { *; }',
+        },
+      },
+    ],
+    [
       'expo-splash-screen',
       {
-        backgroundColor: '#F6F2E9',
+        backgroundColor: '#F7F4EE',
         image: './assets/images/splash-icon.png',
-        imageWidth: 76,
+        imageWidth: 196,
+        dark: {
+          backgroundColor: '#0B221A',
+          image: './assets/images/splash-icon.png',
+        },
       },
     ],
   ],

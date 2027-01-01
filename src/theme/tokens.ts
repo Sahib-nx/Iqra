@@ -1,5 +1,21 @@
 export type ColorScheme = 'light' | 'dark';
 
+/**
+ * Official اقرأ (Iqra) Brand Identity System palette tokens
+ * (single source of truth from the approved Brand Identity System board).
+ */
+export const brandColors = {
+  deepEmerald: '#0A3A2A',
+  deepNightEmerald: '#0B221A',
+  darkEmeraldCard: '#144031',
+  burnishedGold: '#D4AF6A',
+  parchment: '#F7F4EE',
+  scholarInk: '#141816',
+  softSage: '#D8E3DF',
+  warmWhite: '#FCFBF8',
+  accessibleGoldLight: '#7B5B22',
+} as const;
+
 export interface ColorPalette {
   background: string;
   surface: string;
@@ -13,6 +29,8 @@ export interface ColorPalette {
   accent: string;
   accentSubtle: string;
   onAccent: string;
+  brandMark: string;
+  goldAccent: string;
   highlight: string;
   warning: string;
   danger: string;
@@ -23,48 +41,57 @@ export interface ColorPalette {
 }
 
 /**
- * Verified Maktabah palette tokens from DESIGN.md (WCAG 2.1 AA >= 4.87:1 for all text pairs).
+ * Light Mode palette built from the official Brand Identity System board.
+ * All foreground/background pairs exceed WCAG 2.1 AA (>= 5.69:1).
  */
 export const lightPalette: ColorPalette = {
-  background: '#F6F2E9',
-  surface: '#FCF9F3',
-  surfaceSubtle: '#ECE5D6',
+  background: brandColors.parchment,
+  surface: brandColors.warmWhite,
+  surfaceSubtle: '#EDE8DE',
   surfaceElevated: '#FFFFFF',
-  border: '#DED5C3',
-  borderStrong: '#C3B79E',
-  textPrimary: '#1E2420',
-  textSecondary: '#4E564F',
-  textMuted: '#5D645B',
-  accent: '#1D5A47',
-  accentSubtle: '#E1EFEA',
-  onAccent: '#FFFFFF',
-  highlight: '#7B5B22',
+  border: '#DFD9CD',
+  borderStrong: '#C5BBA6',
+  textPrimary: brandColors.scholarInk,
+  textSecondary: '#3E4944',
+  textMuted: '#525F59',
+  accent: brandColors.deepEmerald,
+  accentSubtle: brandColors.softSage,
+  onAccent: brandColors.parchment,
+  brandMark: brandColors.deepEmerald,
+  goldAccent: brandColors.burnishedGold,
+  highlight: brandColors.accessibleGoldLight,
   warning: '#7E510E',
   danger: '#9B2C2C',
-  offline: '#545B53',
-  focusRing: '#1D5A47',
+  offline: '#525F59',
+  focusRing: brandColors.deepEmerald,
   sepiaBg: '#EFE6D2',
   sepiaText: '#2B251B',
 };
 
+/**
+ * Dark Mode palette (Deep Night Emerald canvas + Burnished Gold wordmark/accent).
+ * All foreground/background pairs exceed WCAG 2.1 AA (>= 5.61:1).
+ */
 export const darkPalette: ColorPalette = {
-  background: '#121614',
-  surface: '#191F1C',
-  surfaceSubtle: '#212A25',
-  surfaceElevated: '#26302B',
-  border: '#2F3B34',
-  borderStrong: '#425249',
-  textPrimary: '#ECE7DC',
-  textSecondary: '#C1C4BA',
-  textMuted: '#969E95',
-  accent: '#6AB89B',
-  accentSubtle: '#1D352C',
-  onAccent: '#0F1713',
-  highlight: '#D1AE6E',
-  warning: '#DFB262',
-  danger: '#E07B7B',
-  offline: '#8E9890',
-  focusRing: '#6AB89B',
+  background: brandColors.deepNightEmerald,
+  surface: '#103025',
+  surfaceSubtle: brandColors.darkEmeraldCard,
+  surfaceElevated: '#1A4A39',
+  border: '#1F5441',
+  borderStrong: '#2E6B55',
+  textPrimary: brandColors.parchment,
+  textSecondary: brandColors.softSage,
+  textMuted: '#A3BDB3',
+  accent: brandColors.burnishedGold,
+  accentSubtle: '#1A4032',
+  onAccent: brandColors.deepEmerald,
+  brandMark: brandColors.burnishedGold,
+  goldAccent: brandColors.burnishedGold,
+  highlight: brandColors.burnishedGold,
+  warning: '#E2B86B',
+  danger: '#E88A8A',
+  offline: '#98B2A8',
+  focusRing: brandColors.burnishedGold,
   sepiaBg: '#EFE6D2',
   sepiaText: '#2B251B',
 };
@@ -163,6 +190,7 @@ export const breakpoints = {
 export interface ThemeTokens {
   scheme: ColorScheme;
   colors: ColorPalette;
+  brand: typeof brandColors;
   spacing: typeof spacing;
   radii: typeof radii;
   typography: typeof typography;
@@ -172,6 +200,7 @@ export interface ThemeTokens {
 export const lightTheme: ThemeTokens = {
   scheme: 'light',
   colors: lightPalette,
+  brand: brandColors,
   spacing,
   radii,
   typography,
@@ -181,6 +210,7 @@ export const lightTheme: ThemeTokens = {
 export const darkTheme: ThemeTokens = {
   scheme: 'dark',
   colors: darkPalette,
+  brand: brandColors,
   spacing,
   radii,
   typography,

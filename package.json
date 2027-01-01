@@ -18,11 +18,13 @@
     "config:check": "expo config --type public",
     "fingerprint:check": "npx @expo/fingerprint fingerprint:generate",
     "manifest:generate": "node scripts/generate-update-manifest.mjs",
+    "release:plan": "node scripts/plan-release.mjs",
     "workflows:validate": "node scripts/validate-workflows.mjs"
   },
   "dependencies": {
     "@expo-google-fonts/amiri": "^0.4.1",
     "@expo-google-fonts/ibm-plex-sans-arabic": "^0.4.2",
+    "@expo-google-fonts/inter": "^0.4.3",
     "@expo-google-fonts/literata": "^0.4.3",
     "@expo-google-fonts/noto-naskh-arabic": "^0.4.5",
     "@expo-google-fonts/noto-nastaliq-urdu": "^0.4.2",
@@ -33,6 +35,7 @@
     "expo": "~58.1.5",
     "expo-asset": "~58.0.21",
     "expo-audio": "~58.0.12",
+    "expo-build-properties": "~58.0.12",
     "expo-constants": "~58.0.16",
     "expo-crypto": "~58.0.9",
     "expo-dev-client": "~58.0.23",

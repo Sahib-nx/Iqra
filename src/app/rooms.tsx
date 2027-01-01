@@ -20,7 +20,7 @@ import {
   listCachedRooms,
   listPendingRoomOutboxOps,
 } from '@/data/sqlite/roomRepositories';
-import { getSupabaseStatus } from '@/data/supabase/client';
+import { getSupabaseStatus, subscribeToAuthState } from '@/data/supabase/client';
 import { describeSyncState, type SyncState } from '@/data/sync/outbox';
 import type { BookWithProgress } from '@/domain/models';
 import { buildSharedBookMetadata } from '@/features/rooms/bookMatching';
@@ -118,9 +118,33 @@ export default function RoomsScreen(): React.JSX.Element {
     const t = setTimeout(() => {
       if (active) void loadRooms();
     }, 0);
+
+    // Keep Rooms UI synchronized with session restoration, background token refresh,
+    // explicit sign-out (e.g. from Settings), and genuine session revocation.
+    const unsubscribe = subscribeToAuthState((event, session) => {
+      if (!active) return;
+      if (session?.user) {
+        setUser({ id: session.user.id, email: session.user.email ?? 'Member' });
+        if (event === 'SIGNED_IN') {
+          void loadRooms();
+        }
+      } else if (event === 'SIGNED_OUT') {
+        setUser(null);
+        void listCachedRooms()
+          .then((cached) => {
+            if (active) {
+              setRooms(cached);
+              setSyncState('local_only');
+            }
+          })
+          .catch(() => {});
+      }
+    });
+
     return () => {
       active = false;
       clearTimeout(t);
+      unsubscribe();
     };
   }, [loadRooms]);
 

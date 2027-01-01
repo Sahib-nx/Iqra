@@ -63,11 +63,19 @@ export function validateWorkflowDirectory(dirPath = path.resolve('.github/workfl
       continue;
     }
 
-    // Ensure release workflows never auto-publish on ordinary push/PR
-    if (file.startsWith('release-')) {
-      const triggers = typeof doc.on === 'string' ? [doc.on] : Object.keys(doc.on);
+    // Ensure PRs can never auto-publish updates/releases, and legacy manual
+    // release-* workflows never auto-trigger on push or pull_request.
+    const triggers = typeof doc.on === 'string' ? [doc.on] : Object.keys(doc.on);
+    if (file === 'auto-release.yml') {
+      if (triggers.includes('pull_request')) {
+        errors.push(`${file}: auto-release workflow must not trigger on pull_request.`);
+      }
+      if (!triggers.includes('push')) {
+        errors.push(`${file}: auto-release workflow must trigger on push to main.`);
+      }
+    } else if (file.startsWith('release-')) {
       if (triggers.includes('push') || triggers.includes('pull_request')) {
-        errors.push(`${file}: release workflow must not auto-trigger on push or pull_request.`);
+        errors.push(`${file}: manual release workflow must not auto-trigger on push or pull_request.`);
       }
     }
 

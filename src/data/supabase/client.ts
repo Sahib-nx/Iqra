@@ -1,14 +1,20 @@
 import { AppState } from 'react-native';
 import 'react-native-url-polyfill/auto';
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { createClient, type AuthChangeEvent, type Session, type SupabaseClient } from '@supabase/supabase-js';
+
+import { secureSessionStorage } from './secureSessionStorage';
 
 /**
- * Supabase client boundary (Phase 1).
+ * Supabase client boundary.
  *
- * Remote sync remains DISABLED until EXPO_PUBLIC_SUPABASE_URL and
- * EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY are configured with real project values.
- * Reading, library, bookmarks, highlights, notes, and progress ALWAYS work
- * offline in local-only guest mode without authentication.
+ * - Remote sync remains DISABLED until EXPO_PUBLIC_SUPABASE_URL and
+ *   EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY are configured with real project values.
+ * - Authenticated sessions persist across app restarts in hardware-backed
+ *   `expo-secure-store` (chunked safely beneath Android Keystore's 2048-byte limit).
+ * - Token refresh runs automatically whenever the app is active and pauses cleanly
+ *   when backgrounded — never imposing any arbitrary client-side session expiry.
+ * - Reading, library, bookmarks, highlights, notes, and progress ALWAYS work
+ *   offline in local-only guest mode without authentication.
  */
 
 export interface SupabaseStatus {
@@ -57,14 +63,17 @@ export function getSupabaseClient(): SupabaseClient | null {
 
   cachedClient = createClient(cfg.url, cfg.key, {
     auth: {
-      // Phase 1 keeps guest mode strictly local until remote Supabase is configured.
-      // When enabling remote auth persistence on native, import 'expo-sqlite/localStorage/install'
-      // and pass storage: localStorage.
+      storage: secureSessionStorage,
       autoRefreshToken: true,
-      persistSession: false,
+      persistSession: true,
       detectSessionInUrl: false,
     },
   });
+
+  // Start auto-refresh immediately on cold launch when already foregrounded.
+  if (AppState.currentState === 'active') {
+    void cachedClient.auth.startAutoRefresh();
+  }
 
   if (!appStateListenerAttached) {
     appStateListenerAttached = true;
@@ -81,4 +90,43 @@ export function getSupabaseClient(): SupabaseClient | null {
   }
 
   return cachedClient;
+}
+
+/**
+ * Restores any persisted Supabase session during app startup without clearing
+ * tokens on transient offline/network errors.
+ */
+export async function hydrateAuthSession(): Promise<Session | null> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return null;
+  }
+  try {
+    const { data } = await client.auth.getSession();
+    return data.session ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeToAuthState(
+  listener: (event: AuthChangeEvent, session: Session | null) => void
+): () => void {
+  const client = getSupabaseClient();
+  if (!client) {
+    return () => {};
+  }
+  const { data } = client.auth.onAuthStateChange((event, session) => {
+    listener(event, session);
+  });
+  return () => {
+    data.subscription.unsubscribe();
+  };
+}
+
+/**
+ * Test helper: resets singleton client to simulate a cold app restart.
+ */
+export function __resetSupabaseClientForTests(): void {
+  cachedClient = null;
 }

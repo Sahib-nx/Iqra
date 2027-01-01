@@ -4,6 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BookMarked, BookOpen, Home, Settings, Users } from 'lucide-react-native';
 
 import { AppText } from './AppText';
+import { IqraWordmark } from './brand';
 import { PRIMARY_NAV_ITEMS, type AppRouteKey, type PrimaryNavItem } from '@/navigation/routes';
 import { trailingBorderStyle } from '@/theme/rtl';
 import { useTheme } from '@/theme/ThemeProvider';
@@ -77,13 +78,27 @@ export function AdaptiveNavigation({
             {
               paddingHorizontal: theme.spacing.sm,
               paddingBottom: theme.spacing.xl,
-              alignItems: layout.showRailLabelsExpanded ? 'flex-start' : 'center',
+              flexDirection: layout.showRailLabelsExpanded ? 'row' : 'column',
+              alignItems: 'center',
+              justifyContent: layout.showRailLabelsExpanded ? 'flex-start' : 'center',
+              gap: theme.spacing.sm,
             },
           ]}
         >
-          <AppText variant="title" fontRole="editorial" tone="accent">
-            {layout.showRailLabelsExpanded ? 'Iqra' : 'اقرأ'}
-          </AppText>
+          <IqraWordmark
+            variant="compact"
+            size={layout.showRailLabelsExpanded ? 30 : 34}
+          />
+          {layout.showRailLabelsExpanded ? (
+            <AppText
+              variant="title"
+              fontRole="editorial"
+              tone="accent"
+              style={{ letterSpacing: 0.6 }}
+            >
+              IQRA
+            </AppText>
+          ) : null}
         </View>
 
         {PRIMARY_NAV_ITEMS.map((item) => {

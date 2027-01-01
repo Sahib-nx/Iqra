@@ -1,0 +1,372 @@
+name: Auto Release (Checks → OTA or Signed APK)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'supabase/tests/**'
+      - '.gitignore'
+
+permissions:
+  contents: read
+
+# Serialize production releases so rapid pushes never race, overwrite tags,
+# or publish conflicting OTA / APK updates.
+concurrency:
+  group: auto-release-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Validate & Plan Release (OTA vs Native APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      reason: ${{ steps.plan.outputs.reason }}
+      version_name: ${{ steps.plan.outputs.version_name }}
+      version_code: ${{ steps.plan.outputs.version_code }}
+      runtime_fingerprint: ${{ steps.plan.outputs.runtime_fingerprint }}
+      apk_tag: ${{ steps.plan.outputs.apk_tag }}
+      apk_filename: ${{ steps.plan.outputs.apk_filename }}
+      release_notes: ${{ steps.plan.outputs.release_notes }}
+      previous_version_code: ${{ steps.plan.outputs.previous_version_code }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 20
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate GitHub Actions workflows
+        run: npm run workflows:validate
+
+      - name: TypeScript check
+        run: npm run typecheck
+
+      - name: ESLint check
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test -- --ci
+
+      - name: Expo public config check
+        env:
+          EXPO_PUBLIC_APP_ENV: production
+          IQRA_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_UPDATE_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
+        run: npm run config:check
+
+      - name: Expo Doctor compatibility check
+        run: npx expo-doctor
+
+      - name: Compute production runtime fingerprint & decide OTA vs APK
+        id: plan
+        env:
+          EXPO_PUBLIC_APP_ENV: production
+          IQRA_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_UPDATE_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
+          LATEST_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          CURRENT_FINGERPRINT=$(node -e "const { execSync } = require('node:child_process'); const out = JSON.parse(execSync('npx @expo/fingerprint fingerprint:generate', { encoding: 'utf8' })); console.log(out.hash ?? '');")
+          if [ -z "$CURRENT_FINGERPRINT" ]; then
+            echo "::error::Failed to generate @expo/fingerprint hash."
+            exit 1
+          fi
+          COMMIT_NOTES=$(git log -1 --pretty=%B "$HEAD_SHA" | sed '/^[[:space:]]*$/d' | head -n 6)
+          export CURRENT_FINGERPRINT
+          export COMMIT_NOTES
+          node scripts/plan-release.mjs
+
+      - name: Guard against overwriting an existing release tag
+        if: steps.plan.outputs.mode == 'native_apk'
+        env:
+          TAG_CHECK_URL: https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ steps.plan.outputs.apk_tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node -e '
+            const headers = { Accept: "application/vnd.github+json", Authorization: "Bearer " + process.env.GITHUB_TOKEN };
+            fetch(process.env.TAG_CHECK_URL, { headers }).then((res) => {
+              if (res.ok) {
+                console.error("Release tag already exists — refusing to overwrite an immutable release.");
+                process.exit(1);
+              }
+              console.log("Tag availability confirmed.");
+            }).catch((err) => { console.error("Tag check error:", err.message); process.exit(1); });
+          '
+
+  verify-edge-functions:
+    name: Deno Edge Function Check & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Type-check delete-account Edge Function
+        working-directory: supabase/functions
+        run: deno check --config deno.json delete-account/index.ts
+
+      - name: Run delete-account Edge Function tests
+        working-directory: supabase/functions
+        run: deno test --config deno.json --allow-net --allow-env delete-account/index_test.ts
+
+  publish-ota:
+    name: Auto Publish Silent OTA Update (production)
+    needs: [verify, verify-edge-functions]
+    if: needs.verify.outputs.mode == 'ota'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Expo & EAS CLI
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Validate required Expo configuration
+        env:
+          HAS_EXPO_TOKEN: ${{ secrets.EXPO_TOKEN != '' }}
+          EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+        run: |
+          if [ "$HAS_EXPO_TOKEN" != "true" ]; then
+            echo "::error::Missing EXPO_TOKEN repository secret."
+            exit 1
+          fi
+          if [ -z "$EAS_PROJECT_ID" ]; then
+            echo "::error::Missing EXPO_PUBLIC_EAS_PROJECT_ID repository variable."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Publish silent compatible OTA update
+        env:
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_APP_ENV: production
+          IQRA_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_SUPABASE_URL: ${{ vars.EXPO_PUBLIC_SUPABASE_URL }}
+          EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ vars.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          EXPO_PUBLIC_UPDATE_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
+          OTA_MESSAGE: ${{ needs.verify.outputs.release_notes }}
+        run: |
+          SHORT_MSG=$(printf '%s' "$OTA_MESSAGE" | head -n 1 | cut -c1-180)
+          eas update \
+            --channel production \
+            --platform android \
+            --message "$SHORT_MSG" \
+            --non-interactive
+
+      - name: Write job summary
+        env:
+          REASON: ${{ needs.verify.outputs.reason }}
+          FP: ${{ needs.verify.outputs.runtime_fingerprint }}
+          VER: ${{ needs.verify.outputs.version_name }}
+          CODE: ${{ needs.verify.outputs.version_code }}
+          SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "## Automatic OTA Update Published"
+            echo "- **Decision:** $REASON"
+            echo "- **Target Binary:** \`v$VER\` (code \`$CODE\`)"
+            echo "- **Runtime Fingerprint:** \`$FP\`"
+            echo "- **Commit:** \`$SHA\`"
+            echo "- **Delivery:** Silent background download via EAS Update; applies on next cold restart without interrupting reading."
+            echo "- **Rollback:** Run \`release-ota.yml\` with \`action: rollback\`, \`channel: production\`, \`rollback_target: embedded\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-and-release-apk:
+    name: Auto Build Signed APK & Publish Release
+    needs: [verify, verify-edge-functions]
+    if: needs.verify.outputs.mode == 'native_apk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Expo & EAS CLI
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Validate required Expo configuration
+        env:
+          HAS_EXPO_TOKEN: ${{ secrets.EXPO_TOKEN != '' }}
+          EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+        run: |
+          if [ "$HAS_EXPO_TOKEN" != "true" ]; then
+            echo "::error::Missing EXPO_TOKEN repository secret."
+            exit 1
+          fi
+          if [ -z "$EAS_PROJECT_ID" ]; then
+            echo "::error::Missing EXPO_PUBLIC_EAS_PROJECT_ID repository variable."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build signed Android APK remotely on EAS
+        id: eas
+        env:
+          IQRA_DISTRIBUTION_MODE: direct
+          IQRA_APP_VERSION: ${{ needs.verify.outputs.version_name }}
+          IQRA_ANDROID_VERSION_CODE: ${{ needs.verify.outputs.version_code }}
+          EXPO_PUBLIC_APP_ENV: production
+          EXPO_PUBLIC_EAS_PROJECT_ID: ${{ vars.EXPO_PUBLIC_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_DISTRIBUTION_MODE: direct
+          EXPO_PUBLIC_SUPABASE_URL: ${{ vars.EXPO_PUBLIC_SUPABASE_URL }}
+          EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ vars.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          EXPO_PUBLIC_UPDATE_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/update-manifest.json
+        run: |
+          eas build \
+            --platform android \
+            --profile production \
+            --non-interactive \
+            --json \
+            --wait > eas-build-result.json
+          ARTIFACT_URL=$(node -e "const r = JSON.parse(require('node:fs').readFileSync('eas-build-result.json','utf8')); const b = Array.isArray(r) ? r[0] : r; console.log(b?.artifacts?.buildUrl ?? b?.artifacts?.applicationArchiveUrl ?? '');")
+          BUILD_ID=$(node -e "const r = JSON.parse(require('node:fs').readFileSync('eas-build-result.json','utf8')); const b = Array.isArray(r) ? r[0] : r; console.log(b?.id ?? '');")
+          EAS_RUNTIME_FP=$(node -e "const r = JSON.parse(require('node:fs').readFileSync('eas-build-result.json','utf8')); const b = Array.isArray(r) ? r[0] : r; console.log(b?.runtime?.version ?? b?.fingerprint?.hash ?? '');")
+          if [ -z "$ARTIFACT_URL" ]; then
+            echo "::error::EAS build did not return an artifact URL."
+            exit 1
+          fi
+          echo "artifact_url=$ARTIFACT_URL" >> "$GITHUB_OUTPUT"
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+          echo "runtime_fingerprint=$EAS_RUNTIME_FP" >> "$GITHUB_OUTPUT"
+
+      - name: Download signed APK, verify signer, & generate manifest
+        env:
+          ARTIFACT_URL: ${{ steps.eas.outputs.artifact_url }}
+          APK_FILENAME: ${{ needs.verify.outputs.apk_filename }}
+          APK_TAG: ${{ needs.verify.outputs.apk_tag }}
+          REPO: ${{ github.repository }}
+          VERSION_NAME: ${{ needs.verify.outputs.version_name }}
+          VERSION_CODE: ${{ needs.verify.outputs.version_code }}
+          PREV_CODE: ${{ needs.verify.outputs.previous_version_code }}
+          RUNTIME_FP: ${{ steps.eas.outputs.runtime_fingerprint || needs.verify.outputs.runtime_fingerprint }}
+          RELEASE_NOTES: ${{ needs.verify.outputs.release_notes }}
+          EXPECTED_SIGNER: ${{ vars.EXPO_PUBLIC_EXPECTED_SIGNER_SHA256 }}
+        run: |
+          mkdir -p dist
+          curl --fail --location --proto '=https' --output "dist/$APK_FILENAME" "$ARTIFACT_URL"
+          NORMALIZED_SIGNER=""
+          if [ -n "$EXPECTED_SIGNER" ]; then
+            NORMALIZED_SIGNER=$(echo "$EXPECTED_SIGNER" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          fi
+          if [ -n "$NORMALIZED_SIGNER" ] && command -v apksigner >/dev/null 2>&1; then
+            ACTUAL_CERT=$(apksigner verify --print-certs "dist/$APK_FILENAME" | grep -i "SHA-256 digest" | head -n1 | awk '{print $NF}' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+            if [ -n "$ACTUAL_CERT" ] && [ "$ACTUAL_CERT" != "$NORMALIZED_SIGNER" ]; then
+              echo "::error::APK signer mismatch! actual=$ACTUAL_CERT expected=$NORMALIZED_SIGNER"
+              exit 1
+            fi
+            echo "Verified APK signer matches EXPO_PUBLIC_EXPECTED_SIGNER_SHA256."
+          fi
+          SIGNER_ARG=""
+          if [ -n "$NORMALIZED_SIGNER" ]; then
+            SIGNER_ARG="--expected-signer-sha256 $NORMALIZED_SIGNER"
+          fi
+          PREV_ARG=""
+          if [ -n "$PREV_CODE" ]; then
+            PREV_ARG="--previous-version-code $PREV_CODE"
+          fi
+          # shellcheck disable=SC2086
+          node scripts/generate-update-manifest.mjs \
+            --version-name "$VERSION_NAME" \
+            --version-code "$VERSION_CODE" \
+            --runtime-version "$RUNTIME_FP" \
+            --channel production \
+            --apk-path "dist/$APK_FILENAME" \
+            --apk-url "https://github.com/${REPO}/releases/download/${APK_TAG}/${APK_FILENAME}" \
+            --release-notes "$RELEASE_NOTES" \
+            $PREV_ARG \
+            $SIGNER_ARG \
+            --out "dist/update-manifest.json" \
+            --checksums-out "dist/SHA256SUMS.txt"
+
+      - name: Upload build metadata artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iqra-manifest-${{ needs.verify.outputs.apk_tag }}
+          path: |
+            dist/update-manifest.json
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish signed APK and update manifest to GitHub Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.verify.outputs.apk_tag }}
+          name: Iqra v${{ needs.verify.outputs.version_name }} (code ${{ needs.verify.outputs.version_code }}) [production]
+          body: ${{ needs.verify.outputs.release_notes }}
+          prerelease: false
+          make_latest: 'true'
+          files: |
+            dist/${{ needs.verify.outputs.apk_filename }}
+            dist/update-manifest.json
+            dist/SHA256SUMS.txt
+
+      - name: Write job summary
+        env:
+          REASON: ${{ needs.verify.outputs.reason }}
+          VER: ${{ needs.verify.outputs.version_name }}
+          CODE: ${{ needs.verify.outputs.version_code }}
+          FP: ${{ steps.eas.outputs.runtime_fingerprint || needs.verify.outputs.runtime_fingerprint }}
+          BUILD_ID: ${{ steps.eas.outputs.build_id }}
+          TAG: ${{ needs.verify.outputs.apk_tag }}
+        run: |
+          {
+            echo "## Automatic Native APK Release Published"
+            echo "- **Decision:** $REASON"
+            echo "- **Version:** \`v$VER\` (code \`$CODE\`)"
+            echo "- **Runtime Fingerprint:** \`$FP\`"
+            echo "- **EAS Build ID:** \`$BUILD_ID\`"
+            echo "- **GitHub Release Tag:** \`$TAG\`"
+            echo "- **Delivery:** Available via Iqra's in-app updater (user-confirmed Android PackageInstaller; existing data preserved)."
+          } >> "$GITHUB_STEP_SUMMARY"

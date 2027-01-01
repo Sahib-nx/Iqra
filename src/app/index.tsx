@@ -4,6 +4,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 
 import { AppButton } from '@/components/AppButton';
 import { AppText } from '@/components/AppText';
+import { IqraWordmark } from '@/components/brand';
 import { ScreenContainer } from '@/components/ScreenContainer';
 import { SkeletonBlock } from '@/components/SkeletonBlock';
 import { Surface } from '@/components/Surface';
@@ -47,10 +48,13 @@ export default function HomeScreen(): React.JSX.Element {
   return (
     <ScreenContainer>
       <View style={{ gap: theme.spacing.xs }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <AppText variant="caption" tone="accent">
-            IQRA · {supabaseStatus.configured ? 'CONNECTED' : 'LOCAL GUEST MODE'}
-          </AppText>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: theme.spacing.sm }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.sm }}>
+            <IqraWordmark variant="compact" size={26} />
+            <AppText variant="caption" tone="accent">
+              • IQRA · {supabaseStatus.configured ? 'CONNECTED' : 'LOCAL GUEST MODE'}
+            </AppText>
+          </View>
           <AppText variant="caption" tone="offline">
             Offline ready
           </AppText>

@@ -4,6 +4,7 @@ import { X } from 'lucide-react-native';
 
 import { AppButton } from '@/components/AppButton';
 import { AppText } from '@/components/AppText';
+import { IqraBookLineIcon, IqraWordmark } from '@/components/brand';
 import { ScreenContainer } from '@/components/ScreenContainer';
 import { Surface } from '@/components/Surface';
 import { UpdateSettingsSection } from '@/components/UpdateSettingsSection';
@@ -359,6 +360,40 @@ export default function SettingsScreen(): React.JSX.Element {
       <UpdateSettingsSection />
 
       <VoiceSettingsSection />
+
+      {/* About اقرأ */}
+      <Surface variant="subtle" padding="xl">
+        <View style={{ alignItems: 'center', gap: theme.spacing.sm }}>
+          <IqraWordmark variant="primary" size={56} />
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2 }}>
+            <IqraBookLineIcon size={18} color={theme.brand.burnishedGold} />
+            <AppText variant="label" tone="accent" style={{ letterSpacing: 1 }}>
+              اقرأ • IQRA
+            </AppText>
+          </View>
+          <AppText variant="bodySmall" tone="secondary" align="center">
+            Reading, learning and knowledge companion
+          </AppText>
+          <AppText variant="caption" tone="muted" align="center">
+            Read • Understand • Discuss • Reflect • Remember • Apply
+          </AppText>
+          <View
+            style={{
+              width: '100%',
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+              paddingTop: theme.spacing.md,
+              marginTop: theme.spacing.xs,
+            }}
+          >
+            <AppText variant="caption" tone="muted" align="center">
+              Iqra is a reading and learning companion, not a substitute for qualified Islamic
+              scholarship. For personal or consequential religious rulings, please consult a
+              qualified scholar.
+            </AppText>
+          </View>
+        </View>
+      </Surface>
 
       {/* Explicit permanent remote account deletion confirmation modal */}
       <Modal
