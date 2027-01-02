@@ -1,4 +1,4 @@
-export const LOCAL_SCHEMA_VERSION = 10;
+export const LOCAL_SCHEMA_VERSION = 11;
 
 export interface LocalMigration {
   version: number;
@@ -634,6 +634,14 @@ export const LOCAL_MIGRATIONS: readonly LocalMigration[] = [
       -- Legacy entries default to 'local-guest' so they can never be served to a signed-in user.
       ALTER TABLE ai_response_cache ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-guest';
       CREATE INDEX IF NOT EXISTS ai_cache_owner_idx ON ai_response_cache(owner_id);
+    `,
+  },
+  {
+    version: 11,
+    sql: `
+      -- Store normalized [0, 1] page-relative highlight coordinates for exact PDF rendering
+      -- across zoom levels, tablet widths, pane resizes, and orientation changes.
+      ALTER TABLE highlights ADD COLUMN rects_json TEXT;
     `,
   },
 ];

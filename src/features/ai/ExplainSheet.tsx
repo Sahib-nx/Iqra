@@ -6,7 +6,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { BookmarkPlus, FilePlus2, Mic, RefreshCw, Send, Share2, X } from 'lucide-react-native';
+import { Mic, Send, X } from 'lucide-react-native';
 
 import { AppButton } from '@/components/AppButton';
 import { AppText } from '@/components/AppText';
@@ -26,7 +26,9 @@ import { aiKeyStore } from '@/services/aiKeyStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useTheme } from '@/theme/ThemeProvider';
 import type { StreamPhase } from './adapters/sseTransport';
+import { AnswerActionsBar } from './AnswerActionsBar';
 import { sharedAiRouter } from './sharedRouter';
+import { StructuredExplanationView } from './StructuredExplanationView';
 import {
   AiProviderError,
   type AiConversationTurn,
@@ -102,7 +104,8 @@ export function ExplainSheet({
   const [followUps, setFollowUps] = useState<FollowUpEntry[]>([]);
   const [followUpInput, setFollowUpInput] = useState('');
   const [followUpLoading, setFollowUpLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [savingVaultKey, setSavingVaultKey] = useState<string | null>(null);
+  const [savedVaultKeys, setSavedVaultKeys] = useState<Record<string, true>>({});
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [notePickerTarget, setNotePickerTarget] = useState<{
@@ -112,6 +115,9 @@ export function ExplainSheet({
   const [shareRoomTarget, setShareRoomTarget] = useState<{
     title: string;
     body: string;
+    provenanceLabel: string;
+    aiWarnings: string | null;
+    knowledgeMode: boolean;
   } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -246,10 +252,19 @@ export function ExplainSheet({
     void runExplain({ preferredProvider: nextProvider, bypassCache: true });
   };
 
-  const handleSavePrivately = async (): Promise<void> => {
-    if (!result || saving) return;
-    setSaving(true);
+  const handleSaveToVault = async (params: {
+    key: string;
+    res: AiResponseResult;
+    selectedText: string;
+    voiceFlag: boolean;
+  }): Promise<void> => {
+    if (savingVaultKey || savedVaultKeys[params.key]) return;
+    setSavingVaultKey(params.key);
     try {
+      const targetContext: AiSourceContext = {
+        ...context,
+        selectedText: params.selectedText,
+      };
       const saved = await saveExplanationPrivately({
         bookId: context.bookId,
         bookTitle: context.bookTitle,
@@ -257,11 +272,11 @@ export function ExplainSheet({
         chapterLabel: context.chapterLabel,
         locatorType: context.locatorType,
         locatorValue: context.locatorValue,
-        selectedText: context.selectedText,
-        explanation: result.data,
+        selectedText: params.selectedText,
+        explanation: params.res.data,
         language,
-        provider: result.provider,
-        model: result.model,
+        provider: params.res.provider,
+        model: params.res.model,
       });
       // Mirror into central Knowledge Vault so it is searchable offline
       await saveKnowledgeItem({
@@ -276,20 +291,21 @@ export function ExplainSheet({
           ? `${context.bookTitle} · ${context.chapterLabel}`
           : context.bookTitle,
         body: formatExplanationForNote({
-          context,
-          result,
-          isVoiceQuestion,
+          context: targetContext,
+          result: params.res,
+          isVoiceQuestion: params.voiceFlag,
         }),
-        topicTags: result.data.important_terms.slice(0, 4).map((t) => t.term),
+        topicTags: params.res.data.important_terms.slice(0, 4).map((t) => t.term),
         language,
-        provenanceLabel: `AI EXPLANATION · ${result.provider === 'gemini' ? 'GEMINI' : 'NVIDIA'}`,
+        provenanceLabel: `AI EXPLANATION · ${params.res.provider === 'gemini' ? 'GEMINI' : 'NVIDIA'}`,
       }).catch(() => {});
+      setSavedVaultKeys((prev) => ({ ...prev, [params.key]: true }));
       setSavedNotice('Saved privately to your Knowledge Vault.');
       onSaved?.();
     } catch {
       setSavedNotice('Could not save this explanation.');
     } finally {
-      setSaving(false);
+      setSavingVaultKey(null);
     }
   };
 
@@ -367,198 +383,21 @@ export function ExplainSheet({
 
   const canSwitchProvider = activeProvider === 'gemini' ? hasNvidiaBackup : hasGeminiBackup;
 
-  const renderExplanationBody = (res: AiResponseResult): React.JSX.Element => {
-    const isUrdu = language === 'ur';
-    const textLang = isUrdu ? 'ur' : 'en';
-    const script = isUrdu ? urduScript : undefined;
-
-    return (
-      <View style={{ gap: theme.spacing.md }}>
-        <View style={styles.metaBar}>
-          <AppText variant="caption" tone="muted" style={{ flex: 1 }}>
-            {res.provider === 'gemini' ? 'Gemini' : 'NVIDIA'} · {res.model}
-            {res.fromCache ? ' · Cached' : ''}
-            {!res.fromCache && res.latencyMs > 0 ? ` · ${(res.latencyMs / 1000).toFixed(1)}s` : ''}
-          </AppText>
-    </View>
-
-        {res.usedFallback && res.fallbackReason ? (
-          <View
-            style={[
-              styles.ruleBlock,
-              { borderStartColor: theme.colors.warning },
-            ]}
-          >
-            <AppText variant="caption" tone="warning">
-              {res.fallbackReason}
-            </AppText>
-    </View>
-        ) : null}
-
-        <View style={[styles.ruleBlock, { borderStartColor: theme.colors.accent }]}>
-          <AppText variant="caption" tone="accent">
-            AI EXPLANATION · IN CONTEXT
-          </AppText>
-          <AppText variant="body" language={textLang} urduScript={script}>
-            {res.data.meaning_in_context}
-          </AppText>
-    </View>
-
-        <View style={[styles.ruleBlock, { borderStartColor: theme.colors.borderStrong }]}>
-          <AppText variant="caption" tone="secondary">
-            SIMPLE EXPLANATION
-          </AppText>
-          <AppText variant="body" language={textLang} urduScript={script}>
-            {res.data.simple_explanation}
-          </AppText>
-    </View>
-
-        {res.data.example ? (
-          <View style={[styles.ruleBlock, { borderStartColor: theme.colors.borderStrong }]}>
-            <AppText variant="caption" tone="secondary">
-              EXAMPLE
-            </AppText>
-            <AppText variant="bodySmall" tone="secondary" language={textLang} urduScript={script}>
-              {res.data.example}
-            </AppText>
-    </View>
-        ) : null}
-
-        {res.data.important_terms.length > 0 ? (
-          <View style={{ gap: theme.spacing.xs }}>
-            <AppText variant="caption" tone="secondary">
-              KEY TERMS
-            </AppText>
-            {res.data.important_terms.map((t, i) => (
-              <View
-                key={`${t.term}-${i}`}
-                style={{
-                  backgroundColor: theme.colors.surfaceSubtle,
-                  borderRadius: theme.radii.sm,
-                  paddingHorizontal: theme.spacing.md,
-                  paddingVertical: theme.spacing.sm,
-                  gap: 2,
-                }}
-              >
-                <AppText
-                  variant="label"
-                  language={t.language === 'ar' || t.language === 'ur' ? t.language : undefined}
-                  urduScript={t.language === 'ur' ? urduScript : undefined}
-                >
-                  {t.term}
-                </AppText>
-                <AppText variant="caption" tone="secondary" language={textLang} urduScript={script}>
-                  {t.meaning}
-                </AppText>
-    </View>
-            ))}
-    </View>
-        ) : null}
-
-        {res.data.source_claims.length > 0 ? (
-          <View style={{ gap: theme.spacing.xs }}>
-            <AppText variant="caption" tone="secondary">
-              SOURCE NOTES
-            </AppText>
-            {res.data.source_claims.map((claim, i) => {
-              const badge =
-                claim.basis === 'provided_passage'
-                  ? 'PROVIDED PASSAGE'
-                  : claim.verification === 'disputed'
-                    ? 'DISPUTED · CHECK SCHOLAR'
-                    : claim.verification === 'not_applicable'
-                      ? 'GENERAL CONTEXT'
-                      : 'UNVERIFIED REF';
-              const tone =
-                claim.basis === 'provided_passage'
-                  ? 'accent'
-                  : claim.verification === 'not_applicable'
-                    ? 'muted'
-                    : 'warning';
-              return (
-                <View
-                  key={`${claim.claim}-${i}`}
-                  style={[
-                    styles.ruleBlock,
-                    {
-                      borderStartColor:
-                        tone === 'accent'
-                          ? theme.colors.accent
-                          : tone === 'warning'
-                            ? theme.colors.warning
-                            : theme.colors.borderStrong,
-                    },
-                  ]}
-                >
-                  <AppText variant="caption" tone={tone}>
-                    {badge}
-                    {claim.reference ? ` · ${claim.reference}` : ''}
-                  </AppText>
-                  <AppText variant="caption" tone="secondary" language={textLang} urduScript={script}>
-                    {claim.claim}
-                  </AppText>
-    </View>
-              );
-            })}
-    </View>
-        ) : null}
-
-        {res.data.uncertainty_note ? (
-          <View style={[styles.ruleBlock, { borderStartColor: theme.colors.warning }]}>
-            <AppText variant="caption" tone="warning">
-              UNCERTAINTY / DIFFERENCE
-            </AppText>
-            <AppText variant="caption" tone="secondary" language={textLang} urduScript={script}>
-              {res.data.uncertainty_note}
-            </AppText>
-    </View>
-        ) : null}
-
-        {res.data.scholar_referral_note ? (
-          <View style={[styles.ruleBlock, { borderStartColor: theme.colors.highlight }]}>
-            <AppText variant="caption" tone="highlight">
-              CONSULT A QUALIFIED SCHOLAR
-            </AppText>
-            <AppText variant="caption" tone="secondary" language={textLang} urduScript={script}>
-              {res.data.scholar_referral_note}
-            </AppText>
-    </View>
-        ) : null}
-
-        {res.data.follow_up_questions.length > 0 ? (
-          <View style={{ gap: theme.spacing.xs }}>
-            <AppText variant="caption" tone="secondary">
-              SUGGESTED FOLLOW-UPS
-            </AppText>
-            <View style={styles.controlsRow}>
-              {res.data.follow_up_questions.map((q, idx) => (
-                <Pressable
-                  key={`${q}-${idx}`}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Ask follow-up: ${q}`}
-                  disabled={followUpLoading}
-                  onPress={() => void handleSendFollowUp(q)}
-                  style={[
-                    styles.chip,
-                    {
-                      borderColor: theme.colors.borderStrong,
-                      backgroundColor: theme.colors.surfaceSubtle,
-                      borderRadius: theme.radii.sm,
-                      opacity: followUpLoading ? 0.5 : 1,
-                    },
-                  ]}
-                >
-                  <AppText variant="caption" tone="accent" language={textLang} urduScript={script}>
-                    {q}
-                  </AppText>
-                </Pressable>
-              ))}
-            </View>
-          </View>
-        ) : null}
-    </View>
-    );
-  };
+  const renderExplanationBody = (res: AiResponseResult): React.JSX.Element => (
+    <StructuredExplanationView
+      data={res.data}
+      language={language}
+      urduScript={urduScript}
+      provider={res.provider}
+      model={res.model}
+      fromCache={res.fromCache}
+      latencyMs={res.latencyMs}
+      usedFallback={res.usedFallback}
+      fallbackReason={res.fallbackReason}
+      onSelectFollowUp={(q) => void handleSendFollowUp(q)}
+      followUpDisabled={followUpLoading}
+    />
+  );
 
   return (
     <View
@@ -717,117 +556,63 @@ export function ExplainSheet({
               language={language}
             />
 
-            <View style={styles.controlsRow}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Save explanation to notes"
-                onPress={() =>
-                  setNotePickerTarget({
-                    title: context.chapterLabel
-                      ? `${context.bookTitle} · ${context.chapterLabel}`
-                      : `${context.bookTitle} · AI Note`,
-                    formattedAddition: formatExplanationForNote({
-                      context,
-                      result,
-                      isVoiceQuestion,
-                    }),
-                  })
-                }
-                style={[
-                  styles.actionBtn,
-                  {
-                    backgroundColor: theme.colors.accentSubtle,
-                    borderRadius: theme.radii.sm,
-                  },
-                ]}
-              >
-                <FilePlus2 size={16} color={theme.colors.accent} strokeWidth={1.75} />
-                <AppText variant="caption" tone="accent">
-                  Save to Notes
-                </AppText>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Share explanation to reading room"
-                onPress={() =>
-                  setShareRoomTarget({
-                    title: context.chapterLabel
-                      ? `${context.bookTitle} · ${context.chapterLabel}`
-                      : `${context.bookTitle} · AI Explanation`,
-                    body: formatExplanationForNote({
-                      context,
-                      result,
-                      isVoiceQuestion,
-                    }),
-                  })
-                }
-                style={[
-                  styles.actionBtn,
-                  {
-                    backgroundColor: theme.colors.surfaceSubtle,
-                    borderRadius: theme.radii.sm,
-                  },
-                ]}
-              >
-                <Share2 size={15} color={theme.colors.textPrimary} strokeWidth={1.75} />
-                <AppText variant="caption">Share with Room</AppText>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Save explanation privately"
-                disabled={saving}
-                onPress={() => void handleSavePrivately()}
-                style={[
-                  styles.actionBtn,
-                  {
-                    backgroundColor: theme.colors.surfaceSubtle,
-                    borderRadius: theme.radii.sm,
-                  },
-                ]}
-              >
-                <BookmarkPlus size={16} color={theme.colors.textPrimary} strokeWidth={1.75} />
-                <AppText variant="caption">
-                  {saving ? 'Saving…' : 'Save to Vault'}
-                </AppText>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Regenerate explanation"
-                onPress={() => void runExplain({ bypassCache: true })}
-                style={[
-                  styles.actionBtn,
-                  {
-                    backgroundColor: theme.colors.surfaceSubtle,
-                    borderRadius: theme.radii.sm,
-                  },
-                ]}
-              >
-                <RefreshCw size={15} color={theme.colors.textPrimary} strokeWidth={1.75} />
-                <AppText variant="caption">Retry</AppText>
-              </Pressable>
-
-              {canSwitchProvider ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Switch AI provider"
-                  onPress={handleSwitchProvider}
-                  style={[
-                    styles.actionBtn,
-                    {
-                      backgroundColor: theme.colors.surfaceSubtle,
-                      borderRadius: theme.radii.sm,
-                    },
-                  ]}
-                >
-                  <AppText variant="caption">
-                    Switch to {activeProvider === 'gemini' ? 'NVIDIA' : 'Gemini'}
-                  </AppText>
-                </Pressable>
-              ) : null}
-    </View>
+            <AnswerActionsBar
+              savingVault={savingVaultKey === 'primary'}
+              savedToVault={Boolean(savedVaultKeys.primary)}
+              onSaveToNotes={() =>
+                setNotePickerTarget({
+                  title: context.chapterLabel
+                    ? `${context.bookTitle} · ${context.chapterLabel}`
+                    : `${context.bookTitle} · AI Note`,
+                  formattedAddition: formatExplanationForNote({
+                    context,
+                    result,
+                    isVoiceQuestion,
+                  }),
+                })
+              }
+              onSaveToVault={() =>
+                void handleSaveToVault({
+                  key: 'primary',
+                  res: result,
+                  selectedText: context.selectedText,
+                  voiceFlag: isVoiceQuestion,
+                })
+              }
+              onShareWithRoom={() =>
+                setShareRoomTarget({
+                  title: context.chapterLabel
+                    ? `${context.bookTitle} · ${context.chapterLabel}`
+                    : `${context.bookTitle} · AI Explanation`,
+                  body: formatExplanationForNote({
+                    context,
+                    result,
+                    isVoiceQuestion,
+                  }),
+                  provenanceLabel: `AI EXPLANATION · ${result.provider.toUpperCase()} (${result.model})`,
+                  aiWarnings: result.data.uncertainty_note ?? null,
+                  knowledgeMode: false,
+                })
+              }
+              onShareWithRoomKnowledge={() =>
+                setShareRoomTarget({
+                  title: context.chapterLabel
+                    ? `${context.bookTitle} · ${context.chapterLabel}`
+                    : `${context.bookTitle} · AI Explanation`,
+                  body: formatExplanationForNote({
+                    context,
+                    result,
+                    isVoiceQuestion,
+                  }),
+                  provenanceLabel: `AI EXPLANATION · ${result.provider.toUpperCase()} (${result.model})`,
+                  aiWarnings: result.data.uncertainty_note ?? null,
+                  knowledgeMode: true,
+                })
+              }
+              onRetry={() => void runExplain({ bypassCache: true })}
+              onSwitchProvider={canSwitchProvider ? handleSwitchProvider : undefined}
+              switchProviderLabel={`Switch to ${activeProvider === 'gemini' ? 'NVIDIA' : 'Gemini'}`}
+            />
 
             {savedNotice ? (
               <AppText variant="caption" tone="accent">
@@ -849,37 +634,66 @@ export function ExplainSheet({
                   Q: {item.question}
                 </AppText>
                 {renderExplanationBody(item.result)}
-                <View style={styles.controlsRow}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Save follow-up answer to notes"
-                    onPress={() =>
-                      setNotePickerTarget({
-                        title: context.chapterLabel
-                          ? `${context.bookTitle} · ${context.chapterLabel}`
-                          : `${context.bookTitle} · AI Note`,
-                        formattedAddition: formatExplanationForNote({
-                          context: { ...context, selectedText: item.question },
-                          result: item.result,
-                          isVoiceQuestion: true,
-                        }),
-                      })
-                    }
-                    style={[
-                      styles.actionBtn,
-                      {
-                        backgroundColor: theme.colors.accentSubtle,
-                        borderRadius: theme.radii.sm,
-                      },
-                    ]}
-                  >
-                    <FilePlus2 size={15} color={theme.colors.accent} strokeWidth={1.75} />
-                    <AppText variant="caption" tone="accent">
-                      Save to Notes
-                    </AppText>
-                  </Pressable>
-    </View>
-    </View>
+                <TtsControls
+                  text={`${item.result.data.meaning_in_context} ${item.result.data.simple_explanation}`}
+                  language={language}
+                />
+                <AnswerActionsBar
+                  compact
+                  savingVault={savingVaultKey === item.id}
+                  savedToVault={Boolean(savedVaultKeys[item.id])}
+                  onSaveToNotes={() =>
+                    setNotePickerTarget({
+                      title: context.chapterLabel
+                        ? `${context.bookTitle} · ${context.chapterLabel}`
+                        : `${context.bookTitle} · AI Note`,
+                      formattedAddition: formatExplanationForNote({
+                        context: { ...context, selectedText: item.question },
+                        result: item.result,
+                        isVoiceQuestion: true,
+                      }),
+                    })
+                  }
+                  onSaveToVault={() =>
+                    void handleSaveToVault({
+                      key: item.id,
+                      res: item.result,
+                      selectedText: item.question,
+                      voiceFlag: true,
+                    })
+                  }
+                  onShareWithRoom={() =>
+                    setShareRoomTarget({
+                      title: context.chapterLabel
+                        ? `${context.bookTitle} · ${context.chapterLabel}`
+                        : `${context.bookTitle} · AI Follow-up`,
+                      body: formatExplanationForNote({
+                        context: { ...context, selectedText: item.question },
+                        result: item.result,
+                        isVoiceQuestion: true,
+                      }),
+                      provenanceLabel: `AI EXPLANATION · ${item.result.provider.toUpperCase()} (${item.result.model})`,
+                      aiWarnings: item.result.data.uncertainty_note ?? null,
+                      knowledgeMode: false,
+                    })
+                  }
+                  onShareWithRoomKnowledge={() =>
+                    setShareRoomTarget({
+                      title: context.chapterLabel
+                        ? `${context.bookTitle} · ${context.chapterLabel}`
+                        : `${context.bookTitle} · AI Follow-up`,
+                      body: formatExplanationForNote({
+                        context: { ...context, selectedText: item.question },
+                        result: item.result,
+                        isVoiceQuestion: true,
+                      }),
+                      provenanceLabel: `AI EXPLANATION · ${item.result.provider.toUpperCase()} (${item.result.model})`,
+                      aiWarnings: item.result.data.uncertainty_note ?? null,
+                      knowledgeMode: true,
+                    })
+                  }
+                />
+              </View>
             ))}
 
             <View
@@ -1038,16 +852,15 @@ export function ExplainSheet({
           title={shareRoomTarget.title}
           body={shareRoomTarget.body}
           bookTitle={context.bookTitle}
+          bookEdition={context.bookEdition}
           chapterLabel={context.chapterLabel}
           locatorType={context.locatorType}
           locatorValue={context.locatorValue}
           language={language}
-          provenanceLabel={
-            result
-              ? `AI EXPLANATION · ${result.provider.toUpperCase()} (${result.model})`
-              : 'SHARED AI EXPLANATION'
-          }
-          aiWarnings={result?.data.uncertainty_note ?? null}
+          provenanceLabel={shareRoomTarget.provenanceLabel}
+          aiWarnings={shareRoomTarget.aiWarnings}
+          knowledgeMode={shareRoomTarget.knowledgeMode}
+          allowItemTypeSelection={shareRoomTarget.knowledgeMode}
           onClose={() => setShareRoomTarget(null)}
           onShared={(msg) => setSavedNotice(msg)}
         />

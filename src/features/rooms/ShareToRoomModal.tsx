@@ -46,6 +46,7 @@ export interface ShareToRoomModalProps {
   /** Optional full recap enables per-section sharing (Our Reflections defaults OFF) */
   learningRecap?: LearningRecapRecord | null;
   bookTitle?: string | null;
+  bookEdition?: string | null;
   chapterLabel?: string | null;
   locatorType?: LocatorType | null;
   locatorValue?: string | null;
@@ -54,9 +55,24 @@ export interface ShareToRoomModalProps {
   aiWarnings?: string | null;
   /** If pre-selected (e.g., sharing from inside a room), skips room list step */
   defaultRoomId?: string | null;
+  /** When true, highlights Room Knowledge destination and allows choosing knowledge item type */
+  knowledgeMode?: boolean;
+  /** Allows picking between Explanation, Term, Reference, or Note when publishing */
+  allowItemTypeSelection?: boolean;
   onClose: () => void;
   onShared: (message: string) => void;
 }
+
+const ROOM_KNOWLEDGE_TYPE_OPTIONS: readonly {
+  key: RoomSharedItemType;
+  label: string;
+  categoryHint: string;
+}[] = [
+  { key: 'ai_explanation', label: 'Explanation', categoryHint: 'Explanations & Refs' },
+  { key: 'term', label: 'Key Term', categoryHint: 'Explanations & Refs' },
+  { key: 'reference', label: 'Reference', categoryHint: 'Explanations & Refs' },
+  { key: 'note', label: 'Study Note', categoryHint: 'Notes & Reflections' },
+];
 
 const RECAP_SECTION_LABELS: readonly {
   key: keyof WhatWeLearnedSectionSelection;
@@ -78,6 +94,7 @@ export function ShareToRoomModal({
   body,
   learningRecap = null,
   bookTitle,
+  bookEdition = null,
   chapterLabel,
   locatorType,
   locatorValue,
@@ -85,12 +102,15 @@ export function ShareToRoomModal({
   provenanceLabel,
   aiWarnings,
   defaultRoomId = null,
+  knowledgeMode = false,
+  allowItemTypeSelection = false,
   onClose,
   onShared,
 }: ShareToRoomModalProps): React.JSX.Element {
   const { theme } = useTheme();
   const [rooms, setRooms] = useState<ReadingRoom[]>([]);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(defaultRoomId);
+  const [selectedItemType, setSelectedItemType] = useState<RoomSharedItemType>(itemType);
   const [collections, setCollections] = useState<RoomStudyCollection[]>([]);
   const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null);
   const [creatingColl, setCreatingColl] = useState(false);
@@ -113,6 +133,7 @@ export function ShareToRoomModal({
         setCreatingColl(false);
         setNewCollTitle('');
         setSelectedCollectionId(null);
+        setSelectedItemType(itemType);
         setSectionSelection(DEFAULT_RECAP_SHARE_SECTIONS);
         setLoading(true);
       }
@@ -146,7 +167,7 @@ export function ShareToRoomModal({
     return () => {
       active = false;
     };
-  }, [visible, defaultRoomId]);
+  }, [visible, defaultRoomId, itemType]);
 
   useEffect(() => {
     if (!visible || !selectedRoomId) {
@@ -227,28 +248,42 @@ export function ShareToRoomModal({
     setSharing(true);
     setError(null);
     try {
+      const effectiveItemType = allowItemTypeSelection || knowledgeMode ? selectedItemType : itemType;
+      const effectiveBookTitle = (() => {
+        const base = (bookTitle ?? selectedRoom.bookTitle ?? '').trim();
+        const ed = (bookEdition ?? '').trim();
+        if (!base) return null;
+        if (ed && !base.toLowerCase().includes(ed.toLowerCase())) {
+          return `${base} (${ed})`;
+        }
+        return base;
+      })();
+
       const res = await shareItemWithOutbox({
         roomId: selectedRoom.id,
-        itemType,
+        itemType: effectiveItemType,
         collectionId: selectedCollectionId,
         title,
         body: finalBody,
-        bookTitle: bookTitle ?? selectedRoom.bookTitle ?? null,
+        bookTitle: effectiveBookTitle,
         chapterLabel: chapterLabel ?? selectedRoom.sharedChapterLabel ?? null,
         locatorType: locatorType ?? null,
         locatorValue: locatorValue ?? null,
         language,
         provenanceLabel:
-          provenanceLabel?.trim() || defaultProvenanceLabelForItemType(itemType),
+          provenanceLabel?.trim() || defaultProvenanceLabelForItemType(effectiveItemType),
         aiWarnings: aiWarnings ?? null,
       });
 
+      const destLabel = knowledgeMode
+        ? `“${selectedRoom.name}” Room Knowledge`
+        : `“${selectedRoom.name}”`;
       if (res.duplicate) {
-        onShared(`Already shared in “${selectedRoom.name}” — skipped duplicate.`);
+        onShared(`Already shared in ${destLabel} — skipped duplicate.`);
       } else if (res.synced) {
-        onShared(`Shared a copy with “${selectedRoom.name}”.`);
+        onShared(`Shared a copy with ${destLabel}.`);
       } else {
-        onShared(`Queued to share with “${selectedRoom.name}” when online.`);
+        onShared(`Queued to share with ${destLabel} when online.`);
       }
       onClose();
     } catch (err: unknown) {
@@ -272,9 +307,14 @@ export function ShareToRoomModal({
         >
           <View style={[styles.header, { borderBottomColor: theme.colors.border }]}>
             <View style={{ flex: 1 }}>
-              <AppText variant="heading">Share with Room</AppText>
+              <AppText variant="heading">
+                {knowledgeMode ? 'Share with Room Knowledge' : 'Share with Room'}
+              </AppText>
               <AppText variant="caption" tone="muted">
-                {defaultProvenanceLabelForItemType(itemType)} · Separate snapshot copy
+                {defaultProvenanceLabelForItemType(
+                  allowItemTypeSelection || knowledgeMode ? selectedItemType : itemType
+                )}{' '}
+                · {knowledgeMode ? 'Saved to Room Knowledge' : 'Separate snapshot copy'}
               </AppText>
             </View>
             <Pressable
@@ -362,6 +402,50 @@ export function ShareToRoomModal({
                     </Pressable>
                   );
                 })}
+              </View>
+            ) : null}
+
+            {allowItemTypeSelection || knowledgeMode ? (
+              <View style={{ gap: 6 }}>
+                <AppText variant="label">Room Knowledge destination</AppText>
+                <View style={styles.wrapRow}>
+                  {ROOM_KNOWLEDGE_TYPE_OPTIONS.map((opt) => {
+                    const active = selectedItemType === opt.key;
+                    return (
+                      <Pressable
+                        key={opt.key}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => setSelectedItemType(opt.key)}
+                        style={[
+                          styles.chip,
+                          {
+                            borderColor: active
+                              ? theme.colors.accent
+                              : theme.colors.borderStrong,
+                            backgroundColor: active
+                              ? theme.colors.accentSubtle
+                              : theme.colors.surfaceSubtle,
+                            borderRadius: theme.radii.sm,
+                          },
+                        ]}
+                      >
+                        <AppText
+                          variant="caption"
+                          tone={active ? 'accent' : 'secondary'}
+                        >
+                          {opt.label}
+                        </AppText>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <AppText variant="caption" tone="muted">
+                  Saves into{' '}
+                  {ROOM_KNOWLEDGE_TYPE_OPTIONS.find((o) => o.key === selectedItemType)
+                    ?.categoryHint ?? 'Explanations & Refs'}{' '}
+                  inside Room Knowledge (members only; private notes remain private).
+                </AppText>
               </View>
             ) : null}
 
@@ -553,7 +637,11 @@ export function ShareToRoomModal({
               >
                 <Share2 size={16} color={theme.colors.onAccent} strokeWidth={1.75} />
                 <AppText variant="label" tone="onAccent">
-                  {sharing ? 'Publishing copy…' : `Share Copy with ${selectedRoom.name}`}
+                  {sharing
+                    ? 'Publishing copy…'
+                    : knowledgeMode
+                      ? `Save to ${selectedRoom.name} Knowledge`
+                      : `Share Copy with ${selectedRoom.name}`}
                 </AppText>
               </Pressable>
             ) : null}

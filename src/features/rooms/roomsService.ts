@@ -12,6 +12,7 @@ import {
   pruneCachedRoomsNotIn,
   removeCachedRoom,
   removeCachedSharedItem,
+  upsertCachedSharedItem,
   upsertCachedStudyCollection,
 } from '@/data/sqlite/roomRepositories';
 import { clearAiResponseCache } from '@/data/sqlite/aiRepositories';
@@ -617,10 +618,15 @@ export async function shareItemWithOutbox(input: {
     body: cleanBody,
   });
 
-  // Guard against accidental duplicate publishing (offline or rapid double tap)
-  const alreadyCached = await hasCachedSharedItemWithDigest(input.roomId, sourceDigest).catch(
-    () => false
-  );
+  const user = await getCurrentAuthUser();
+
+  // Guard against accidental duplicate publishing by the SAME author (offline or rapid double tap)
+  // — matches Postgres UNIQUE (room_id, author_id, source_digest).
+  const alreadyCached = await hasCachedSharedItemWithDigest(
+    input.roomId,
+    sourceDigest,
+    user?.id ?? null
+  ).catch(() => false);
   if (alreadyCached) {
     return {
       synced: true,
@@ -629,7 +635,6 @@ export async function shareItemWithOutbox(input: {
     };
   }
 
-  const user = await getCurrentAuthUser();
   const payload = {
     room_id: input.roomId,
     author_id: user?.id ?? '',
@@ -660,7 +665,11 @@ export async function shareItemWithOutbox(input: {
     return { synced: false, error: 'Queued locally — sign in & sync when online.' };
   }
 
-  const { error } = await client.from('room_shared_items').insert(payload);
+  const { data: insertedRow, error } = await client
+    .from('room_shared_items')
+    .insert(payload)
+    .select('*')
+    .single();
   if (error) {
     if (error.code === '23505') {
       return {
@@ -676,6 +685,12 @@ export async function shareItemWithOutbox(input: {
       payload,
     });
     return { synced: false, error: error.message };
+  }
+
+  if (insertedRow) {
+    await upsertCachedSharedItem(mapSharedItem(insertedRow as Record<string, unknown>)).catch(
+      () => {}
+    );
   }
 
   await client.from('room_events').insert({

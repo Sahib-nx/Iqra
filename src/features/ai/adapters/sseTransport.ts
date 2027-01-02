@@ -12,8 +12,11 @@ export interface HttpStreamRequest {
   /** Optional tighter timeout before any bytes/SSE data arrive on slow/stalled streams */
   firstTokenTimeoutMs?: number;
   signal?: AbortSignal;
-  /** Return true when actual answer content (not reasoning/keep-alive) arrived to clear firstTokenTimer */
-  onSseDataLine?: (data: string) => boolean | void;
+  /**
+   * Return `true` when actual useful answer content (not reasoning/keep-alive/whitespace)
+   * arrived to clear firstTokenTimer, or return an `AiProviderError` to fail & abort immediately.
+   */
+  onSseDataLine?: (data: string) => boolean | AiProviderError | void;
 }
 
 export interface HttpStreamResponse {
@@ -335,8 +338,18 @@ export function executeXhrRequest(
       }
 
       const dispatchData = (data: string): void => {
-        const gotContent = req.onSseDataLine!(data);
-        if (gotContent === true && !receivedAnyData) {
+        if (settled) return;
+        const result = req.onSseDataLine!(data);
+        if (result instanceof AiProviderError) {
+          fail(result);
+          try {
+            xhr.abort();
+          } catch {
+            // Ignore abort race
+          }
+          return;
+        }
+        if (result === true && !receivedAnyData) {
           receivedAnyData = true;
           if (firstTokenTimer) {
             clearTimeout(firstTokenTimer);
@@ -345,7 +358,7 @@ export function executeXhrRequest(
       };
 
       let newlineIdx = lineBuffer.indexOf('\n');
-      while (newlineIdx !== -1) {
+      while (newlineIdx !== -1 && !settled) {
         const line = lineBuffer.slice(0, newlineIdx).replace(/\r$/, '').trim();
         lineBuffer = lineBuffer.slice(newlineIdx + 1);
         if (line.startsWith('data:')) {
@@ -357,7 +370,7 @@ export function executeXhrRequest(
         newlineIdx = lineBuffer.indexOf('\n');
       }
 
-      if (isFinal && lineBuffer.trim().startsWith('data:')) {
+      if (!settled && isFinal && lineBuffer.trim().startsWith('data:')) {
         const data = lineBuffer.trim().slice(5).trim();
         lineBuffer = '';
         if (data && data !== '[DONE]') {

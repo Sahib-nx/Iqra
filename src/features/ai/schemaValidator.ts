@@ -1,6 +1,8 @@
 import {
   AiProviderError,
   type AiProviderId,
+  type AnswerBasis,
+  type AnswerReadingQuestionV1,
   type ClaimBasis,
   type ClaimVerification,
   type ExplainSelectionV1,
@@ -243,4 +245,92 @@ export function isCompleteCacheableExplanation(data: ExplainSelectionV1 | null |
     }
   }
   return true;
+}
+
+export interface ValidatedReadingQuestion {
+  data: AnswerReadingQuestionV1;
+  downgradedClaimsCount: number;
+}
+
+function normalizeAnswerBasis(raw: unknown): AnswerBasis {
+  if (
+    raw === 'provided_passage' ||
+    raw === 'book_context' ||
+    raw === 'general_context' ||
+    raw === 'mixed'
+  ) {
+    return raw;
+  }
+  return 'general_context';
+}
+
+export function validateReadingQuestionObject(
+  parsed: unknown,
+  provider: AiProviderId
+): ValidatedReadingQuestion {
+  if (!isRecord(parsed)) {
+    throw new AiProviderError({
+      kind: 'malformed_output',
+      provider,
+      message: 'The AI response did not match the expected reading-question format.',
+    });
+  }
+
+  const answer = asNonEmptyString(parsed.answer);
+  if (!answer) {
+    throw new AiProviderError({
+      kind: 'malformed_output',
+      provider,
+      message: 'The AI response was missing a direct answer and was not saved.',
+    });
+  }
+
+  const { claims, downgradedCount } = normalizeSourceClaims(parsed.source_claims);
+  let uncertaintyNote = asOptionalString(parsed.uncertainty_note);
+  if (downgradedCount > 0 && !uncertaintyNote) {
+    uncertaintyNote =
+      'One or more cited references could not be independently verified by اقرأ.';
+  }
+
+  return {
+    data: {
+      answer,
+      answer_basis: normalizeAnswerBasis(parsed.answer_basis),
+      simple_explanation: asOptionalString(parsed.simple_explanation),
+      example: asOptionalString(parsed.example),
+      important_terms: normalizeImportantTerms(parsed.important_terms),
+      source_claims: claims,
+      uncertainty_note: uncertaintyNote,
+      suggested_followups: normalizeFollowUps(parsed.suggested_followups),
+      scholar_referral_note: asOptionalString(parsed.scholar_referral_note),
+    },
+    downgradedClaimsCount: downgradedCount,
+  };
+}
+
+export function parseAndValidateReadingQuestion(
+  rawText: string,
+  provider: AiProviderId
+): ValidatedReadingQuestion {
+  const jsonText = extractJsonObjectText(rawText);
+  if (!jsonText) {
+    throw new AiProviderError({
+      kind: 'malformed_output',
+      provider,
+      message: 'The AI response could not be parsed cleanly. Please retry.',
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    throw new AiProviderError({
+      kind: 'malformed_output',
+      provider,
+      message: 'The AI returned incomplete or invalid formatting. Please retry.',
+    });
+  }
+
+  return validateReadingQuestionObject(parsed, provider);
 }

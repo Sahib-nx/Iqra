@@ -204,25 +204,43 @@ export function AiSettingsSection(): React.JSX.Element {
         return;
       }
 
-      const result =
-        provider === 'gemini'
-          ? await testGeminiConnection({ apiKey: storedKey, model: settings.geminiModel })
-          : await testNvidiaConnection({ apiKey: storedKey, model: settings.nvidiaModel });
-
-      if (result.ok) {
-        setProviderState(provider, (prev) => ({
-          ...prev,
-          testing: false,
-          statusText: `Connection verified (${result.latencyMs} ms).`,
-          statusTone: 'accent',
-        }));
+      if (provider === 'gemini') {
+        const result = await testGeminiConnection({ apiKey: storedKey, model: settings.geminiModel });
+        if (result.ok) {
+          setProviderState(provider, (prev) => ({
+            ...prev,
+            testing: false,
+            statusText: `Connection verified (${result.latencyMs} ms).`,
+            statusTone: 'accent',
+          }));
+        } else {
+          setProviderState(provider, (prev) => ({
+            ...prev,
+            testing: false,
+            statusText: result.error.message,
+            statusTone: 'danger',
+          }));
+        }
       } else {
-        setProviderState(provider, (prev) => ({
-          ...prev,
-          testing: false,
-          statusText: result.error.message,
-          statusTone: 'danger',
-        }));
+        const result = await testNvidiaConnection({ apiKey: storedKey, model: settings.nvidiaModel });
+        if (result.ok) {
+          const statusText = result.inferenceVerified
+            ? `Inference verified — first content: ${result.firstContentMs ?? result.latencyMs} ms, total: ${result.latencyMs} ms.`
+            : `Connection verified (${result.latencyMs} ms).`;
+          setProviderState(provider, (prev) => ({
+            ...prev,
+            testing: false,
+            statusText,
+            statusTone: 'accent',
+          }));
+        } else {
+          setProviderState(provider, (prev) => ({
+            ...prev,
+            testing: false,
+            statusText: result.error.message,
+            statusTone: 'danger',
+          }));
+        }
       }
     } catch {
       setProviderState(provider, (prev) => ({

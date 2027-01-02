@@ -47,6 +47,59 @@ export interface ExplainSelectionV1 {
   scholar_referral_note: string | null;
 }
 
+export type AnswerBasis =
+  | 'provided_passage'
+  | 'book_context'
+  | 'general_context'
+  | 'mixed';
+
+/**
+ * Spec §7.5 dedicated structured output contract for general Reading Chat
+ * questions & follow-up questions (`answerReadingQuestion`).
+ * Distinct from `ExplainSelectionV1` — never uses empty `selected_text`
+ * as a substitute for a general reading question.
+ */
+export interface AnswerReadingQuestionV1 {
+  answer: string;
+  answer_basis: AnswerBasis;
+  simple_explanation: string | null;
+  example: string | null;
+  important_terms: ImportantTerm[];
+  source_claims: SourceClaim[];
+  uncertainty_note: string | null;
+  suggested_followups: string[];
+  scholar_referral_note: string | null;
+}
+
+export type AiStructuredAnswer =
+  | { kind: 'explain_selection'; data: ExplainSelectionV1 }
+  | { kind: 'answer_reading_question'; data: AnswerReadingQuestionV1 };
+
+export interface AiQuestionContext {
+  bookId: string;
+  bookTitle: string;
+  bookAuthor: string;
+  bookEdition: string | null;
+  chapterLabel: string | null;
+  locatorType: LocatorType;
+  locatorValue: string;
+  /** Present ONLY when a passage or OCR excerpt is actively pinned */
+  selectedPassage?: string | null;
+  beforeText?: string;
+  afterText?: string;
+}
+
+export interface AiQuestionResponseResult {
+  data: AnswerReadingQuestionV1;
+  provider: AiProviderId;
+  model: string;
+  promptVersion: string;
+  usedFallback: boolean;
+  fallbackReason: string | null;
+  latencyMs: number;
+  timeToFirstTokenMs: number | null;
+}
+
 export interface AiSourceContext {
   bookId: string;
   bookTitle: string;

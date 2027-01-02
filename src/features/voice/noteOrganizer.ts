@@ -3,8 +3,11 @@ import { runRoutedAiTask } from '@/features/ai/sharedRouter';
 import { extractJsonObjectText } from '@/features/ai/schemaValidator';
 import {
   AiProviderError,
+  type AiProviderId,
+  type AiQuestionContext,
   type AiResponseResult,
   type AiSourceContext,
+  type AnswerReadingQuestionV1,
 } from '@/features/ai/types';
 
 const ORGANIZE_TIMEOUT_MS = 22_000;
@@ -86,6 +89,104 @@ export function formatExplanationForNote(params: {
   if (result.data.scholar_referral_note) {
     lines.push('');
     lines.push(`**Scholar referral:** ${result.data.scholar_referral_note}`);
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Formats an `AnswerReadingQuestionV1` response as clean Markdown for Notes,
+ * Knowledge Vault, Room, or Room Knowledge sharing — preserving full source attribution,
+ * answer basis, provenance, and unverified/disputed markers.
+ */
+export function formatReadingQuestionForNote(params: {
+  context: AiQuestionContext;
+  question: string;
+  data: AnswerReadingQuestionV1;
+  provider: AiProviderId;
+  model: string;
+}): string {
+  const { context, question, data, provider, model } = params;
+  const lines: string[] = [];
+
+  const sourceParts: string[] = [context.bookTitle];
+  if (context.bookEdition) sourceParts.push(context.bookEdition);
+  if (context.chapterLabel) sourceParts.push(context.chapterLabel);
+  if (context.locatorType === 'pdf_page' && context.locatorValue) {
+    sourceParts.push(`Page ${context.locatorValue}`);
+  } else if (context.locatorType === 'physical_page' && context.locatorValue) {
+    sourceParts.push(`Page ${context.locatorValue}`);
+  } else if (context.locatorValue && context.locatorValue !== context.chapterLabel) {
+    sourceParts.push(context.locatorValue);
+  }
+
+  const basisLabelMap: Record<AnswerReadingQuestionV1['answer_basis'], string> = {
+    provided_passage: 'Provided passage',
+    book_context: 'Book context',
+    general_context: 'General context',
+    mixed: 'Mixed (passage + context)',
+  };
+
+  lines.push('### Reading Question & AI Answer');
+  lines.push(`**Source:** ${sourceParts.join(' · ')}`);
+  lines.push(`**Basis:** ${basisLabelMap[data.answer_basis]}`);
+  lines.push(`**Model:** ${provider === 'gemini' ? 'Gemini' : 'NVIDIA'} · ${model} (AI study note)`);
+
+  if (question.trim()) {
+    lines.push('');
+    lines.push(`**Question:** ${question.trim()}`);
+  }
+  if (context.selectedPassage?.trim()) {
+    lines.push('');
+    lines.push(`**Passage:** ${context.selectedPassage.trim()}`);
+  }
+
+  lines.push('');
+  lines.push(`**Answer:** ${data.answer}`);
+
+  if (data.simple_explanation) {
+    lines.push('');
+    lines.push(`**Simple explanation:** ${data.simple_explanation}`);
+  }
+
+  if (data.example) {
+    lines.push('');
+    lines.push(`**Example:** ${data.example}`);
+  }
+
+  if (data.important_terms.length > 0) {
+    lines.push('');
+    lines.push('**Key terms:**');
+    for (const term of data.important_terms) {
+      lines.push(`- **${term.term}:** ${term.meaning}`);
+    }
+  }
+
+  if (data.source_claims.length > 0) {
+    lines.push('');
+    lines.push('**Source notes:**');
+    for (const claim of data.source_claims) {
+      const label =
+        claim.basis === 'provided_passage'
+          ? 'Provided passage'
+          : claim.verification === 'disputed'
+            ? 'DISPUTED'
+            : claim.verification === 'not_applicable'
+              ? 'General context'
+              : 'UNVERIFIED REF';
+      const ref = claim.reference ? ` (${claim.reference})` : '';
+      lines.push(`- **${label}${ref}:** ${claim.claim}`);
+    }
+  }
+
+  if (data.uncertainty_note) {
+    lines.push('');
+    lines.push(`**Uncertainty:** ${data.uncertainty_note}`);
+  }
+
+  if (data.scholar_referral_note) {
+    lines.push('');
+    lines.push(`**Scholar referral:** ${data.scholar_referral_note}`);
   }
 
   return lines.join('\n');

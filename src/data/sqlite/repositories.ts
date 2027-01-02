@@ -10,6 +10,7 @@ import {
   type BookmarkRecord,
   type HighlightColor,
   type HighlightRecord,
+  type HighlightRect,
   type LocatorType,
   type NoteRecord,
   type NoteType,
@@ -505,9 +506,50 @@ interface HighlightRow {
   locator_value: string;
   chapter_label: string | null;
   color: HighlightColor;
+  rects_json?: string | null;
   visibility: 'private';
   created_at: string;
   updated_at: string;
+}
+
+function parseHighlightRects(raw: string | null | undefined): HighlightRect[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const valid: HighlightRect[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const x = Number(r.x);
+      const y = Number(r.y);
+      const w = Number(r.w);
+      const h = Number(r.h);
+      if (
+        Number.isFinite(x) &&
+        Number.isFinite(y) &&
+        Number.isFinite(w) &&
+        Number.isFinite(h) &&
+        w > 0 &&
+        h > 0 &&
+        x >= -0.05 &&
+        y >= -0.05 &&
+        x <= 1.05 &&
+        y <= 1.05
+      ) {
+        valid.push({
+          x: Math.max(0, Math.min(1, x)),
+          y: Math.max(0, Math.min(1, y)),
+          w: Math.max(0, Math.min(1, w)),
+          h: Math.max(0, Math.min(1, h)),
+        });
+      }
+      if (valid.length >= 120) break;
+    }
+    return valid.length > 0 ? valid : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function listHighlights(
@@ -528,6 +570,7 @@ export async function listHighlights(
     locatorValue: r.locator_value,
     chapterLabel: r.chapter_label,
     color: r.color,
+    rects: parseHighlightRects(r.rects_json),
     visibility: 'private',
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -542,6 +585,7 @@ export async function addHighlight(
     locatorValue: string;
     chapterLabel?: string | null;
     color?: HighlightColor;
+    rects?: HighlightRect[] | null;
   },
   dbOverride?: SQLiteDatabase
 ): Promise<HighlightRecord> {
@@ -550,11 +594,14 @@ export async function addHighlight(
   const timestamp = nowIso();
   const text = input.selectedText.trim();
   const color = input.color ?? 'brass';
+  const normalizedRects =
+    input.rects && input.rects.length > 0 ? input.rects.slice(0, 120) : null;
+  const rectsJson = normalizedRects ? JSON.stringify(normalizedRects) : null;
   await db.runAsync(
     `INSERT INTO highlights (
       id, user_id, book_id, selected_text, locator_type, locator_value,
-      chapter_label, color, visibility, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'private', ?, ?)`,
+      chapter_label, color, rects_json, visibility, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'private', ?, ?)`,
     [
       id,
       GUEST_USER_ID,
@@ -564,6 +611,7 @@ export async function addHighlight(
       input.locatorValue,
       input.chapterLabel ?? null,
       color,
+      rectsJson,
       timestamp,
       timestamp,
     ]
@@ -577,6 +625,7 @@ export async function addHighlight(
     locatorValue: input.locatorValue,
     chapterLabel: input.chapterLabel ?? null,
     color,
+    rects: normalizedRects,
     visibility: 'private',
     createdAt: timestamp,
     updatedAt: timestamp,

@@ -551,14 +551,62 @@ export async function upsertCachedStudyCollection(col: RoomStudyCollection): Pro
 
 export async function hasCachedSharedItemWithDigest(
   roomId: string,
-  sourceDigest: string
+  sourceDigest: string,
+  authorId?: string | null
 ): Promise<boolean> {
   const db = await getDatabase();
-  const row = await db.getFirstAsync<{ id: string }>(
-    'SELECT id FROM local_room_shared_items WHERE room_id = ? AND source_digest = ? LIMIT 1;',
-    [roomId, sourceDigest]
-  );
+  const row = authorId
+    ? await db.getFirstAsync<{ id: string }>(
+        'SELECT id FROM local_room_shared_items WHERE room_id = ? AND author_id = ? AND source_digest = ? LIMIT 1;',
+        [roomId, authorId, sourceDigest]
+      )
+    : await db.getFirstAsync<{ id: string }>(
+        'SELECT id FROM local_room_shared_items WHERE room_id = ? AND source_digest = ? LIMIT 1;',
+        [roomId, sourceDigest]
+      );
   return Boolean(row);
+}
+
+export async function upsertCachedSharedItem(item: RoomSharedItem): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(
+    `INSERT INTO local_room_shared_items (
+       id, room_id, author_id, author_name, item_type, collection_id,
+       title, body, book_title, chapter_label, locator_type, locator_value,
+       language, provenance_label, ai_warnings, source_digest,
+       version, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       title = excluded.title,
+       body = excluded.body,
+       collection_id = excluded.collection_id,
+       provenance_label = excluded.provenance_label,
+       ai_warnings = excluded.ai_warnings,
+       source_digest = excluded.source_digest,
+       version = excluded.version,
+       updated_at = excluded.updated_at;`,
+    [
+      item.id,
+      item.roomId,
+      item.authorId,
+      item.authorName,
+      item.itemType,
+      item.collectionId,
+      item.title,
+      item.body,
+      item.bookTitle,
+      item.chapterLabel,
+      item.locatorType,
+      item.locatorValue,
+      item.language,
+      item.provenanceLabel,
+      item.aiWarnings,
+      item.sourceDigest,
+      item.version,
+      item.createdAt,
+      item.updatedAt,
+    ]
+  );
 }
 
 export async function getLinkedLocalBookId(roomId: string): Promise<string | null> {

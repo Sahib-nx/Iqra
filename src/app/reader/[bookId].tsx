@@ -19,7 +19,10 @@ import {
   Camera,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  FilePlus2,
   Highlighter,
+  MessageSquareText,
   Mic,
   Minus,
   NotebookPen,
@@ -27,6 +30,7 @@ import {
   Plus,
   Sparkles,
   Type,
+  X,
 } from 'lucide-react-native';
 
 import { AppButton } from '@/components/AppButton';
@@ -54,6 +58,7 @@ import type {
   BookmarkRecord,
   BookWithProgress,
   HighlightRecord,
+  HighlightRect,
   NoteRecord,
 } from '@/domain/models';
 import {
@@ -73,9 +78,11 @@ import { ExplainSheet } from '@/features/ai/ExplainSheet';
 import {
   ReadingConversationPanel,
   type ActiveOcrPageContext,
+  type ActiveSelectionContext,
 } from '@/features/ai/ReadingConversationPanel';
 import type { TempReadingSessionSnapshot } from '@/features/ai/conversationEngine';
 import type { AiSourceContext } from '@/features/ai/types';
+import { SaveToNoteModal } from '@/features/voice/SaveToNoteModal';
 import { VoiceComposer } from '@/features/voice/VoiceComposer';
 import { OcrCaptureModal } from '@/features/ocr/OcrCaptureModal';
 import { logDebug } from '@/core/logger';
@@ -169,17 +176,27 @@ export default function ReaderScreen(): React.JSX.Element {
     timer: ReturnType<typeof setTimeout>;
   } | null>(null);
 
-  // Adjustable tablet inspector width & persistent OCR reading conversation
+  // Adjustable tablet inspector width & shared Study Notes / Reading Chat state
   const [wideInspector, setWideInspector] = useState(false);
-  const [tabletSideTab, setTabletSideTab] = useState<'notes' | 'chat'>('notes');
+  const [sideTab, setSideTab] = useState<'notes' | 'chat'>('notes');
   const [phoneChatOpen, setPhoneChatOpen] = useState(false);
   const [phoneChatExpanded, setPhoneChatExpanded] = useState(false);
   const [incomingOcrPage, setIncomingOcrPage] = useState<ActiveOcrPageContext | null>(null);
   const tempChatSessionRef = useRef<TempReadingSessionSnapshot | null>(null);
 
   // Shared UI state
+  const epubWebViewRef = useRef<PdfWebViewHandle | null>(null);
   const [selectedText, setSelectedText] = useState('');
   const [selectionCfi, setSelectionCfi] = useState('');
+  const [selectedRects, setSelectedRects] = useState<HighlightRect[] | null>(null);
+  const [selectionBeforeText, setSelectionBeforeText] = useState('');
+  const [selectionAfterText, setSelectionAfterText] = useState('');
+  const [incomingSelection, setIncomingSelection] = useState<ActiveSelectionContext | null>(null);
+  const [selectionNoteTarget, setSelectionNoteTarget] = useState<{
+    title: string;
+    formattedAddition: string;
+    locatorValue: string;
+  } | null>(null);
   const [explainContext, setExplainContext] = useState<AiSourceContext | null>(null);
   const [explainIsVoice, setExplainIsVoice] = useState(false);
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
@@ -394,12 +411,12 @@ export default function ReaderScreen(): React.JSX.Element {
 
   // Group saved PDF highlights by page string so WebView re-renders them on open/page/zoom/theme
   const pdfHighlightsByPage = useMemo(() => {
-    const map: Record<string, { id: string; text: string; color: string }[]> = {};
+    const map: Record<string, { id: string; text: string; color: string; rects?: HighlightRect[] | null }[]> = {};
     for (const h of highlights) {
       if (h.locatorType !== 'pdf_page') continue;
       const key = h.locatorValue;
       const list = map[key] ?? [];
-      list.push({ id: h.id, text: h.selectedText, color: h.color });
+      list.push({ id: h.id, text: h.selectedText, color: h.color, rects: h.rects ?? null });
       map[key] = list;
     }
     return map;
@@ -560,6 +577,20 @@ export default function ReaderScreen(): React.JSX.Element {
     showNotice('Bookmark saved locally.');
   };
 
+  const clearActiveSelection = useCallback(() => {
+    setSelectedText('');
+    setSelectionCfi('');
+    setSelectedRects(null);
+    setSelectionBeforeText('');
+    setSelectionAfterText('');
+    pdfWebViewRef.current?.injectJavaScript(
+      'if (window.__IQRA_PDF__ && window.__IQRA_PDF__.clearSelection) { window.__IQRA_PDF__.clearSelection(); } true;'
+    );
+    epubWebViewRef.current?.injectJavaScript(
+      'if (window.__IQRA_EPUB__ && window.__IQRA_EPUB__.clearSelection) { window.__IQRA_EPUB__.clearSelection(); } true;'
+    );
+  }, []);
+
   const handleSaveHighlight = async (): Promise<void> => {
     if (!book || !selectedText.trim()) return;
     const locatorVal =
@@ -571,11 +602,68 @@ export default function ReaderScreen(): React.JSX.Element {
       locatorValue: locatorVal,
       chapterLabel: currentLocator.label,
       color: 'brass',
+      rects: book.format === 'pdf' ? selectedRects : null,
     });
     setHighlights((prev) => [created, ...prev]);
-    setSelectedText('');
-    setSelectionCfi('');
+    clearActiveSelection();
     showNotice('Highlight saved locally.');
+  };
+
+  const handleCopySelection = (): void => {
+    if (!selectedText.trim()) return;
+    if (book?.format === 'pdf') {
+      pdfWebViewRef.current?.injectJavaScript(
+        'if (window.__IQRA_PDF__ && window.__IQRA_PDF__.copySelection) { window.__IQRA_PDF__.copySelection(); } true;'
+      );
+    } else if (book?.format === 'epub') {
+      epubWebViewRef.current?.injectJavaScript(
+        'if (window.__IQRA_EPUB__ && window.__IQRA_EPUB__.copySelection) { window.__IQRA_EPUB__.copySelection(); } true;'
+      );
+    }
+  };
+
+  const handleExplainSelectionInChat = (): void => {
+    if (!book || !selectedText.trim()) return;
+    const locatorVal =
+      book.format === 'epub' && selectionCfi ? selectionCfi : currentLocator.value;
+    const selectionPayload: ActiveSelectionContext = {
+      selectedText: selectedText.trim(),
+      beforeText: selectionBeforeText || undefined,
+      afterText: selectionAfterText || undefined,
+      chapterLabel: currentLocator.label,
+      locatorType: currentLocator.type,
+      locatorValue: locatorVal,
+    };
+    setIncomingSelection(selectionPayload);
+    setExplainContext(null);
+    setExplainIsVoice(false);
+    if (isTabletSplit) {
+      setSideTab('chat');
+    } else {
+      openPhoneReadingChat();
+    }
+  };
+
+  const handleAddNoteFromSelection = (): void => {
+    if (!book || !selectedText.trim()) return;
+    const locatorVal =
+      book.format === 'epub' && selectionCfi ? selectionCfi : currentLocator.value;
+    const sourceParts = [
+      book.title,
+      book.edition ?? undefined,
+      currentLocator.label,
+    ].filter((s): s is string => Boolean(s));
+    const formatted = [
+      '### Selected Passage',
+      `**Source:** ${sourceParts.join(' · ')}`,
+      '',
+      `> ${selectedText.trim()}`,
+    ].join('\n');
+    setSelectionNoteTarget({
+      title: `${book.title} · ${currentLocator.label}`,
+      formattedAddition: formatted,
+      locatorValue: locatorVal,
+    });
   };
 
   const handlePdfMessage = (event: WebViewMessageEvent): void => {
@@ -587,6 +675,10 @@ export default function ReaderScreen(): React.JSX.Element {
         hasTextLayer?: boolean;
         zoom?: number;
         text?: string;
+        rects?: HighlightRect[];
+        beforeText?: string;
+        afterText?: string;
+        ok?: boolean;
         base64?: string;
         message?: string;
       };
@@ -620,7 +712,25 @@ export default function ReaderScreen(): React.JSX.Element {
           });
         }
       } else if (msg.type === 'selection') {
-        setSelectedText(msg.text ?? '');
+        // Ignore stale selection events arriving from a previous page
+        if (typeof msg.page === 'number' && msg.page !== pdfPage) {
+          return;
+        }
+        const nextText = msg.text ?? '';
+        setSelectedText(nextText);
+        if (nextText) {
+          setSelectedRects(
+            Array.isArray(msg.rects) && msg.rects.length > 0 ? msg.rects : null
+          );
+          setSelectionBeforeText(typeof msg.beforeText === 'string' ? msg.beforeText : '');
+          setSelectionAfterText(typeof msg.afterText === 'string' ? msg.afterText : '');
+        } else {
+          setSelectedRects(null);
+          setSelectionBeforeText('');
+          setSelectionAfterText('');
+        }
+      } else if (msg.type === 'copied') {
+        showNotice(msg.ok ? 'Copied selected text.' : 'Could not copy selection.');
       } else if (msg.type === 'error' && msg.message) {
         if (pendingPageCaptureRef.current) {
           const pending = pendingPageCaptureRef.current;
@@ -643,6 +753,9 @@ export default function ReaderScreen(): React.JSX.Element {
         cfi?: string;
         ratio?: number;
         text?: string;
+        beforeText?: string;
+        afterText?: string;
+        ok?: boolean;
       };
       if (msg.type === 'cfi' && msg.cfi && epub) {
         const parsed = parseEpubCfi(msg.cfi);
@@ -659,8 +772,14 @@ export default function ReaderScreen(): React.JSX.Element {
       } else if (msg.type === 'ready' && msg.cfi && epubRestoreSteps.length === 0) {
         setEpubCfi(msg.cfi);
       } else if (msg.type === 'selection') {
-        setSelectedText(msg.text ?? '');
+        const nextText = msg.text ?? '';
+        setSelectedText(nextText);
         setSelectionCfi(msg.cfi ?? '');
+        setSelectedRects(null);
+        setSelectionBeforeText(typeof msg.beforeText === 'string' ? msg.beforeText : '');
+        setSelectionAfterText(typeof msg.afterText === 'string' ? msg.afterText : '');
+      } else if (msg.type === 'copied') {
+        showNotice(msg.ok ? 'Copied selected text.' : 'Could not copy selection.');
       }
     } catch {
       // Ignore malformed WebView messages
@@ -669,6 +788,7 @@ export default function ReaderScreen(): React.JSX.Element {
 
   const changePdfPage = (nextPage: number): void => {
     const clamped = Math.max(1, Math.min(Math.max(1, pdfNumPages), nextPage));
+    clearActiveSelection();
     setPdfPage(clamped);
     if (pdfMode === 'native') {
       const pct = pdfNumPages > 0 ? Math.min(100, Math.round((clamped / pdfNumPages) * 100)) : 0;
@@ -742,8 +862,7 @@ export default function ReaderScreen(): React.JSX.Element {
     setEpubRestoreSteps([]);
     setEpubRestoreOffset(null);
     setEpubCfi(nextCfi);
-    setSelectedText('');
-    setSelectionCfi('');
+    clearActiveSelection();
     const pct = Math.round((clamped / Math.max(1, epub.chapters.length)) * 100);
     setEpubProgressPct(pct);
     void handleSaveProgress(nextCfi, pct, epub.chapters[clamped]?.title ?? null);
@@ -854,6 +973,94 @@ export default function ReaderScreen(): React.JSX.Element {
     />
   );
 
+  const openPhoneReadingChat = (): void => {
+    setPhoneChatExpanded(false);
+    setSideTab('chat');
+    setPhoneChatOpen(true);
+  };
+
+  const renderSharedSideTabs = (targetPresentation: 'tablet_pane' | 'phone_sheet'): React.JSX.Element => (
+    <View style={{ flex: 1 }}>
+      {book ? (
+        <View
+          style={{
+            flexDirection: 'row',
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+            backgroundColor: theme.colors.surface,
+          }}
+        >
+          <Pressable
+            accessibilityRole="tab"
+            accessibilityState={{ selected: sideTab === 'notes' }}
+            onPress={() => setSideTab('notes')}
+            style={{
+              flex: 1,
+              minHeight: 42,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderBottomWidth: 2,
+              borderBottomColor: sideTab === 'notes' ? theme.colors.accent : 'transparent',
+            }}
+          >
+            <AppText
+              variant="caption"
+              tone={sideTab === 'notes' ? 'accent' : 'secondary'}
+            >
+              Study Notes
+            </AppText>
+          </Pressable>
+          <Pressable
+            accessibilityRole="tab"
+            accessibilityState={{ selected: sideTab === 'chat' }}
+            onPress={() => setSideTab('chat')}
+            style={{
+              flex: 1,
+              minHeight: 42,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderBottomWidth: 2,
+              borderBottomColor: sideTab === 'chat' ? theme.colors.accent : 'transparent',
+            }}
+          >
+            <AppText
+              variant="caption"
+              tone={sideTab === 'chat' ? 'accent' : 'secondary'}
+            >
+              Reading Chat
+            </AppText>
+          </Pressable>
+        </View>
+      ) : null}
+      {book && sideTab === 'chat' ? (
+        <ReadingConversationPanel
+          bookId={book.id}
+          bookTitle={book.title}
+          bookAuthor={book.author}
+          bookEdition={book.edition}
+          chapterLabel={currentLocator.label}
+          locatorType={currentLocator.type}
+          currentPageLabel={currentLocator.label}
+          currentLocatorValue={currentLocator.value}
+          incomingOcrPage={incomingOcrPage}
+          onIncomingOcrConsumed={() => setIncomingOcrPage(null)}
+          incomingSelection={incomingSelection}
+          onIncomingSelectionConsumed={() => setIncomingSelection(null)}
+          tempSessionRef={tempChatSessionRef}
+          presentation={targetPresentation}
+          onClose={
+            targetPresentation === 'phone_sheet' ? () => setInspectorOpen(false) : undefined
+          }
+          onNotesChanged={() => {
+            void listNotes(book.id).then((list) => setNotes(list));
+          }}
+        />
+      ) : (
+        inspectorElement
+      )}
+    </View>
+  );
+
   return (
     <View style={[styles.root, { backgroundColor: paperColors.background, paddingTop: insets.top }]}>
       <View
@@ -951,7 +1158,10 @@ export default function ReaderScreen(): React.JSX.Element {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Open notes and bookmarks"
-            onPress={() => setInspectorOpen(true)}
+            onPress={() => {
+              setSideTab('notes');
+              setInspectorOpen(true);
+            }}
             style={styles.iconBtn}
           >
             <NotebookPen size={19} color={theme.colors.accent} strokeWidth={1.75} />
@@ -1243,6 +1453,35 @@ export default function ReaderScreen(): React.JSX.Element {
                     Ask by Voice
                   </AppText>
                 </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Open Reading Chat"
+                  onPress={() => {
+                    if (isTabletSplit) {
+                      setExplainContext(null);
+                      setSideTab('chat');
+                    } else {
+                      openPhoneReadingChat();
+                    }
+                  }}
+                  style={[
+                    styles.selAction,
+                    {
+                      backgroundColor: theme.colors.accentSubtle,
+                      borderWidth: 1,
+                      borderColor: theme.colors.accent,
+                      borderRadius: theme.radii.md,
+                      minHeight: 46,
+                      paddingHorizontal: 16,
+                    },
+                  ]}
+                >
+                  <MessageSquareText size={16} color={theme.colors.accent} strokeWidth={1.75} />
+                  <AppText variant="label" tone="accent">
+                    Reading Chat
+                  </AppText>
+                </Pressable>
               </View>
 
               {/* Reading History */}
@@ -1370,6 +1609,11 @@ export default function ReaderScreen(): React.JSX.Element {
                   originWhitelist={['*']}
                   source={{ html: pdfShellHtml }}
                   javaScriptEnabled
+                  textZoom={100}
+                  setBuiltInZoomControls={false}
+                  overScrollMode="never"
+                  allowsLinkPreview={false}
+                  nestedScrollEnabled
                   onMessage={handlePdfMessage}
                   style={{ flex: 1, backgroundColor: paperColors.background }}
                 />
@@ -1377,10 +1621,13 @@ export default function ReaderScreen(): React.JSX.Element {
             </View>
           ) : epub ? (
             <WebView
+              ref={epubWebViewRef as React.RefObject<never>}
               key={`${epubChapterIndex}-${paperTheme}-${urduScript}-${fontSize}-${lineHeightMultiplier}-${epubFontCss.length}-${chapterHighlightKey}`}
               originWhitelist={['*']}
               source={{ html: epubHtml }}
               javaScriptEnabled
+              allowsLinkPreview={false}
+              overScrollMode="never"
               onMessage={handleEpubMessage}
               style={{ flex: 1, backgroundColor: paperColors.background }}
             />
@@ -1397,46 +1644,63 @@ export default function ReaderScreen(): React.JSX.Element {
                 },
               ]}
             >
-              <AppText variant="caption" tone="secondary" numberOfLines={1} style={{ flex: 1 }}>
-                “{selectedText}”
-              </AppText>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Explain selected text with AI"
-                onPress={() => {
-                  if (!book || !selectedText.trim()) return;
-                  const locatorVal =
-                    book.format === 'epub' && selectionCfi ? selectionCfi : currentLocator.value;
-                  setExplainIsVoice(false);
-                  setExplainContext({
-                    bookId: book.id,
-                    bookTitle: book.title,
-                    bookAuthor: book.author,
-                    bookEdition: book.edition,
-                    chapterLabel: currentLocator.label,
-                    locatorType: currentLocator.type,
-                    locatorValue: locatorVal,
-                    selectedText: selectedText.trim(),
-                  });
-                }}
-                style={[styles.selAction, { backgroundColor: theme.colors.surfaceSubtle, borderRadius: theme.radii.sm }]}
-              >
-                <Sparkles size={16} color={theme.colors.highlight} strokeWidth={1.75} />
-                <AppText variant="caption" tone="highlight">
-                  Explain
+              <View style={styles.selectionHeaderRow}>
+                <AppText variant="caption" tone="secondary" numberOfLines={2} style={{ flex: 1 }}>
+                  “{selectedText}”
                 </AppText>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Highlight selected text"
-                onPress={() => void handleSaveHighlight()}
-                style={[styles.selAction, { backgroundColor: theme.colors.accentSubtle, borderRadius: theme.radii.sm }]}
-              >
-                <Highlighter size={16} color={theme.colors.accent} strokeWidth={1.75} />
-                <AppText variant="caption" tone="accent">
-                  Highlight
-                </AppText>
-              </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear selection"
+                  onPress={clearActiveSelection}
+                  style={styles.clearSelBtn}
+                >
+                  <X size={16} color={theme.colors.textMuted} strokeWidth={1.75} />
+                </Pressable>
+              </View>
+              <View style={styles.selectionActionsRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Highlight selected text"
+                  onPress={() => void handleSaveHighlight()}
+                  style={[styles.selAction, { backgroundColor: theme.colors.accentSubtle, borderRadius: theme.radii.sm }]}
+                >
+                  <Highlighter size={15} color={theme.colors.accent} strokeWidth={1.75} />
+                  <AppText variant="caption" tone="accent">
+                    Highlight
+                  </AppText>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Add selected text to note"
+                  onPress={handleAddNoteFromSelection}
+                  style={[styles.selAction, { backgroundColor: theme.colors.surfaceSubtle, borderRadius: theme.radii.sm }]}
+                >
+                  <FilePlus2 size={15} color={theme.colors.textPrimary} strokeWidth={1.75} />
+                  <AppText variant="caption">Add Note</AppText>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Explain selected text in Reading Chat"
+                  onPress={handleExplainSelectionInChat}
+                  style={[styles.selAction, { backgroundColor: theme.colors.surfaceSubtle, borderRadius: theme.radii.sm }]}
+                >
+                  <Sparkles size={15} color={theme.colors.highlight} strokeWidth={1.75} />
+                  <AppText variant="caption" tone="highlight">
+                    Explain
+                  </AppText>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Copy selected text"
+                  onPress={handleCopySelection}
+                  style={[styles.selAction, { backgroundColor: theme.colors.surfaceSubtle, borderRadius: theme.radii.sm }]}
+                >
+                  <Copy size={14} color={theme.colors.textSecondary} strokeWidth={1.75} />
+                  <AppText variant="caption" tone="secondary">
+                    Copy
+                  </AppText>
+                </Pressable>
+              </View>
             </View>
           ) : null}
 
@@ -1497,6 +1761,31 @@ export default function ReaderScreen(): React.JSX.Element {
                 </View>
               ) : null}
 
+              {!isTabletSplit ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Open Reading Chat"
+                  onPress={openPhoneReadingChat}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    minHeight: 36,
+                    paddingHorizontal: 10,
+                    marginHorizontal: 2,
+                    borderRadius: theme.radii.sm,
+                    borderWidth: 1,
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.accentSubtle,
+                  }}
+                >
+                  <MessageSquareText size={14} color={theme.colors.accent} strokeWidth={1.75} />
+                  <AppText variant="caption" tone="accent">
+                    Chat
+                  </AppText>
+                </Pressable>
+              ) : null}
+
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Next page or chapter"
@@ -1551,77 +1840,7 @@ export default function ReaderScreen(): React.JSX.Element {
                 }}
               />
             ) : (
-              <View style={{ flex: 1 }}>
-                {book ? (
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      borderBottomWidth: 1,
-                      borderBottomColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface,
-                    }}
-                  >
-                    <Pressable
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: tabletSideTab === 'notes' }}
-                      onPress={() => setTabletSideTab('notes')}
-                      style={{
-                        flex: 1,
-                        minHeight: 40,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        borderBottomWidth: 2,
-                        borderBottomColor:
-                          tabletSideTab === 'notes' ? theme.colors.accent : 'transparent',
-                      }}
-                    >
-                      <AppText
-                        variant="caption"
-                        tone={tabletSideTab === 'notes' ? 'accent' : 'secondary'}
-                      >
-                        Study Notes
-                      </AppText>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: tabletSideTab === 'chat' }}
-                      onPress={() => setTabletSideTab('chat')}
-                      style={{
-                        flex: 1,
-                        minHeight: 40,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        borderBottomWidth: 2,
-                        borderBottomColor:
-                          tabletSideTab === 'chat' ? theme.colors.accent : 'transparent',
-                      }}
-                    >
-                      <AppText
-                        variant="caption"
-                        tone={tabletSideTab === 'chat' ? 'accent' : 'secondary'}
-                      >
-                        Reading Chat
-                      </AppText>
-                    </Pressable>
-                  </View>
-                ) : null}
-                {book && tabletSideTab === 'chat' ? (
-                  <ReadingConversationPanel
-                    bookId={book.id}
-                    bookTitle={book.title}
-                    bookEdition={book.edition}
-                    chapterLabel={currentLocator.label}
-                    currentPageLabel={currentLocator.label}
-                    currentLocatorValue={currentLocator.value}
-                    incomingOcrPage={incomingOcrPage}
-                    onIncomingOcrConsumed={() => setIncomingOcrPage(null)}
-                    tempSessionRef={tempChatSessionRef}
-                    presentation="tablet_pane"
-                  />
-                ) : (
-                  inspectorElement
-                )}
-              </View>
+              renderSharedSideTabs('tablet_pane')
             )}
           </View>
         ) : null}
@@ -1637,8 +1856,17 @@ export default function ReaderScreen(): React.JSX.Element {
           onRequestClose={() => setInspectorOpen(false)}
         >
           <View style={styles.modalInspectorBackdrop}>
-            <View style={[styles.modalInspectorSheet, { borderTopColor: theme.colors.border }]}>
-              {inspectorElement}
+            <View
+              style={[
+                styles.modalInspectorSheet,
+                {
+                  backgroundColor: theme.colors.surface,
+                  borderTopColor: theme.colors.border,
+                  paddingBottom: Math.max(insets.bottom, 6),
+                },
+              ]}
+            >
+              {renderSharedSideTabs('phone_sheet')}
             </View>
           </View>
         </Modal>
@@ -1758,10 +1986,9 @@ export default function ReaderScreen(): React.JSX.Element {
             });
             if (isTabletSplit) {
               setExplainContext(null);
-              setTabletSideTab('chat');
+              setSideTab('chat');
             } else {
-              setPhoneChatExpanded(false);
-              setPhoneChatOpen(true);
+              openPhoneReadingChat();
             }
           }}
           onSaveToNotes={async (title, body) => {
@@ -1800,21 +2027,48 @@ export default function ReaderScreen(): React.JSX.Element {
               <ReadingConversationPanel
                 bookId={book.id}
                 bookTitle={book.title}
+                bookAuthor={book.author}
                 bookEdition={book.edition}
                 chapterLabel={currentLocator.label}
+                locatorType={currentLocator.type}
                 currentPageLabel={currentLocator.label}
                 currentLocatorValue={currentLocator.value}
                 incomingOcrPage={incomingOcrPage}
                 onIncomingOcrConsumed={() => setIncomingOcrPage(null)}
+                incomingSelection={incomingSelection}
+                onIncomingSelectionConsumed={() => setIncomingSelection(null)}
                 tempSessionRef={tempChatSessionRef}
                 presentation="phone_sheet"
                 expanded={phoneChatExpanded}
                 onToggleExpand={() => setPhoneChatExpanded((v) => !v)}
                 onClose={() => setPhoneChatOpen(false)}
+                onNotesChanged={() => {
+                  void listNotes(book.id).then((list) => setNotes(list));
+                }}
               />
             </View>
           </View>
         </Modal>
+      ) : null}
+      {selectionNoteTarget && book ? (
+        <SaveToNoteModal
+          visible
+          currentBookId={book.id}
+          currentBookTitle={book.title}
+          locatorType={currentLocator.type}
+          locatorValue={selectionNoteTarget.locatorValue}
+          chapterLabel={currentLocator.label}
+          defaultNewTitle={selectionNoteTarget.title}
+          formattedAddition={selectionNoteTarget.formattedAddition}
+          onClose={() => setSelectionNoteTarget(null)}
+          onSaved={(msg, updatedCurrentBook) => {
+            showNotice(msg);
+            if (updatedCurrentBook) {
+              void listNotes(book.id).then((list) => setNotes(list));
+            }
+            clearActiveSelection();
+          }}
+        />
       ) : null}
     </View>
   );
@@ -1857,14 +2111,29 @@ const styles = StyleSheet.create({
     minHeight: 50,
   },
   selectionBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
     marginHorizontal: 12,
     marginBottom: 8,
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderWidth: 1,
-    gap: 10,
+    gap: 8,
+  },
+  selectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  selectionActionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+  },
+  clearSelBtn: {
+    minWidth: 32,
+    minHeight: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   selAction: {
     flexDirection: 'row',

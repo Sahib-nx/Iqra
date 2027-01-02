@@ -88,6 +88,14 @@ export interface BookmarkRecord {
   updatedAt: string;
 }
 
+export interface HighlightRect {
+  /** Normalized page-relative coordinates in [0, 1] — zoom, width & rotation independent */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface HighlightRecord {
   id: string;
   userId: string;
@@ -97,6 +105,8 @@ export interface HighlightRecord {
   locatorValue: string;
   chapterLabel: string | null;
   color: HighlightColor;
+  /** Optional normalized page-relative rects for exact coordinate PDF highlights */
+  rects?: HighlightRect[] | null;
   visibility: 'private';
   createdAt: string;
   updatedAt: string;

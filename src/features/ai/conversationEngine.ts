@@ -1,4 +1,15 @@
-import type { AiConversationTurn, AiMessageRecord, ConversationMode } from './types';
+import {
+  parseAndValidateExplanation,
+  parseAndValidateReadingQuestion,
+} from './schemaValidator';
+import type {
+  AiConversationTurn,
+  AiMessageRecord,
+  AiStructuredAnswer,
+  AnswerReadingQuestionV1,
+  ConversationMode,
+  ExplainSelectionV1,
+} from './types';
 
 /** Maximum verbatim recent turns sent on each follow-up to keep token usage bounded */
 export const MAX_VERBATIM_TURNS = 6;
@@ -6,6 +17,104 @@ export const MAX_VERBATIM_TURNS = 6;
 export const MAX_SOURCE_EXCERPT_CHARS = 240;
 /** Maximum characters kept inside rolling `contextSummary` */
 export const MAX_CONTEXT_SUMMARY_CHARS = 1200;
+
+/**
+ * Serializes a validated `ExplainSelectionV1` payload for storage in `ai_messages.content`
+ * (zero database schema migration required; legacy plain-text rows remain readable).
+ */
+export function serializeStructuredExplanation(data: ExplainSelectionV1): string {
+  return JSON.stringify(data);
+}
+
+/**
+ * Serializes a validated `AnswerReadingQuestionV1` payload for storage in `ai_messages.content`
+ * tagged with `schema: 'AnswerReadingQuestionV1'` so renderers preserve the distinct contract.
+ */
+export function serializeReadingQuestionAnswer(data: AnswerReadingQuestionV1): string {
+  return JSON.stringify({
+    schema: 'AnswerReadingQuestionV1',
+    ...data,
+  });
+}
+
+/**
+ * Attempts to parse and strictly validate either an `AnswerReadingQuestionV1` or an
+ * `ExplainSelectionV1` payload from a stored or in-memory assistant message.
+ * Returns `null` for legacy plain-text messages so they continue rendering cleanly.
+ */
+export function tryParseStructuredAnswer(rawContent: string): AiStructuredAnswer | null {
+  const trimmed = rawContent.trim();
+  if (!trimmed.startsWith('{')) {
+    return null;
+  }
+  try {
+    const rawObj = JSON.parse(trimmed) as Record<string, unknown>;
+    if (rawObj && rawObj.schema === 'AnswerReadingQuestionV1') {
+      return {
+        kind: 'answer_reading_question',
+        data: parseAndValidateReadingQuestion(trimmed, 'gemini').data,
+      };
+    }
+    if (rawObj && typeof rawObj.answer === 'string' && !rawObj.meaning_in_context) {
+      return {
+        kind: 'answer_reading_question',
+        data: parseAndValidateReadingQuestion(trimmed, 'gemini').data,
+      };
+    }
+  } catch {
+    // Fall through to ExplainSelectionV1 validation attempt
+  }
+  try {
+    return {
+      kind: 'explain_selection',
+      data: parseAndValidateExplanation(trimmed, 'gemini').data,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Backward-compatible helper returning `ExplainSelectionV1` when present.
+ */
+export function tryParseStructuredExplanation(rawContent: string): ExplainSelectionV1 | null {
+  const parsed = tryParseStructuredAnswer(rawContent);
+  return parsed?.kind === 'explain_selection' ? parsed.data : null;
+}
+
+/**
+ * Converts a structured Iqra answer (`ExplainSelectionV1` or `AnswerReadingQuestionV1`)
+ * into concise plain text suitable for TTS speech, rolling context summaries, and prompt history.
+ */
+export function formatStructuredAnswerPlainText(
+  data: ExplainSelectionV1 | AnswerReadingQuestionV1
+): string {
+  if ('answer' in data) {
+    const parts: string[] = [data.answer.trim()];
+    if (data.simple_explanation?.trim()) {
+      parts.push(data.simple_explanation.trim());
+    }
+    if (data.example?.trim()) {
+      parts.push(`Example: ${data.example.trim()}`);
+    }
+    return parts.filter(Boolean).join(' ');
+  }
+  const parts: string[] = [data.meaning_in_context.trim(), data.simple_explanation.trim()];
+  if (data.example?.trim()) {
+    parts.push(`Example: ${data.example.trim()}`);
+  }
+  return parts.filter(Boolean).join(' ');
+}
+
+function readableMessageText(m: Pick<AiMessageRecord, 'role' | 'content'>): string {
+  if (m.role === 'assistant') {
+    const structured = tryParseStructuredAnswer(m.content);
+    if (structured) {
+      return formatStructuredAnswerPlainText(structured.data);
+    }
+  }
+  return m.content;
+}
 
 /**
  * Truncates OCR/page reference text to a compact excerpt so full-page OCR content
@@ -72,10 +181,13 @@ export function buildBoundedConversationContext(params: {
   if (all.length <= maxTurns) {
     return {
       contextSummary: (params.existingSummary ?? '').trim(),
-      recentTurns: all.map((m) => ({
-        role: m.role,
-        content: m.pageLabel ? `[${m.pageLabel}] ${m.content}` : m.content,
-      })),
+      recentTurns: all.map((m) => {
+        const text = readableMessageText(m);
+        return {
+          role: m.role,
+          content: m.pageLabel ? `[${m.pageLabel}] ${text}` : text,
+        };
+      }),
       prunedCount: 0,
     };
   }
@@ -88,7 +200,7 @@ export function buildBoundedConversationContext(params: {
     summaryParts.push(params.existingSummary.trim());
   }
   for (const m of older) {
-    const snippet = m.content.replace(/\s+/g, ' ').trim().slice(0, 120);
+    const snippet = readableMessageText(m).replace(/\s+/g, ' ').trim().slice(0, 120);
     if (!snippet) continue;
     const prefix = m.pageLabel ? `[${m.pageLabel}] ` : '';
     summaryParts.push(`${m.role === 'user' ? 'Q' : 'A'}: ${prefix}${snippet}`);
@@ -102,10 +214,13 @@ export function buildBoundedConversationContext(params: {
 
   return {
     contextSummary,
-    recentTurns: recent.map((m) => ({
-      role: m.role,
-      content: m.pageLabel ? `[${m.pageLabel}] ${m.content}` : m.content,
-    })),
+    recentTurns: recent.map((m) => {
+      const text = readableMessageText(m);
+      return {
+        role: m.role,
+        content: m.pageLabel ? `[${m.pageLabel}] ${text}` : text,
+      };
+    }),
     prunedCount: older.length,
   };
 }
@@ -166,6 +281,15 @@ export function formatMessageSourceMeta(params: {
  * temporary OCR reading conversation across phone sheet close/reopen
  * or tablet tab switches — ZERO database or AsyncStorage writes.
  */
+export interface ActiveSelectionSnapshot {
+  selectedText: string;
+  beforeText?: string;
+  afterText?: string;
+  chapterLabel: string;
+  locatorType: 'pdf_page' | 'epub_cfi' | 'physical_page';
+  locatorValue: string;
+}
+
 export interface TempReadingSessionSnapshot {
   bookId: string;
   activeConvId: string | null;
@@ -175,4 +299,5 @@ export interface TempReadingSessionSnapshot {
   activePageLabel: string | null;
   activeLocatorValue: string | null;
   activeExtractedText: string | null;
+  activePassage?: ActiveSelectionSnapshot | null;
 }

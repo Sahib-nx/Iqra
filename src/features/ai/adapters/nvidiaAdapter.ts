@@ -4,30 +4,88 @@ import type {
   ProviderGenerateInput,
   ProviderGenerateOutput,
 } from './geminiAdapter';
-import { executeJsonRequest, executeXhrRequest, mapHttpStatusToError } from './sseTransport';
+import {
+  executeJsonRequest,
+  executeXhrRequest,
+  mapHttpStatusToError,
+  sanitizeErrorMessage,
+} from './sseTransport';
 
 export type NvidiaReasoningEffort = 'low' | 'high' | 'max';
 
 /**
  * Ordinary study/reading/OCR tasks use `low` reasoning effort on GLM-5.3-Flash.
- * Official NVIDIA NIM docs note that the model defaults to `max`, which can stall
- * mobile requests for 1-2 minutes while emitting only `reasoning_content`.
+ * Official NVIDIA NIM docs confirm that thinking is always enabled and `reasoning_effort`
+ * defaults to `max` when omitted, which can stall mobile requests while emitting only
+ * `reasoning_content`.
  */
 export const DEFAULT_NVIDIA_REASONING_EFFORT: NvidiaReasoningEffort = 'low';
-export const NVIDIA_FIRST_TOKEN_TIMEOUT_MS = 20_000;
+export const NVIDIA_FIRST_TOKEN_TIMEOUT_MS = 18_000;
 export const NVIDIA_TOTAL_TIMEOUT_MS = 45_000;
+/**
+ * Reasoning tokens count directly toward `max_tokens` on GLM-5.3-Flash.
+ * Ensuring a sensible minimum budget prevents internal reasoning from starving
+ * structured JSON output and finishing with `finish_reason: "length"` + empty content.
+ */
+export const NVIDIA_MIN_JSON_MAX_TOKENS = 2048;
+export const NVIDIA_MIN_TEXT_MAX_TOKENS = 512;
+export const NVIDIA_MAX_ALLOWED_TOKENS = 4096;
+
+export function computeNvidiaMaxTokens(
+  requestedMaxTokens: number,
+  expectJson: boolean
+): number {
+  const floor = expectJson ? NVIDIA_MIN_JSON_MAX_TOKENS : NVIDIA_MIN_TEXT_MAX_TOKENS;
+  const safeRequested = Number.isFinite(requestedMaxTokens) && requestedMaxTokens > 0
+    ? Math.round(requestedMaxTokens)
+    : floor;
+  return Math.min(NVIDIA_MAX_ALLOWED_TOKENS, Math.max(floor, safeRequested));
+}
 
 interface OpenAiCompatChunk {
   choices?: {
     finish_reason?: string | null;
-    delta?: { content?: string; reasoning_content?: string };
-    message?: { content?: string; reasoning_content?: string };
+    delta?: { content?: string | null; reasoning_content?: string | null };
+    message?: { content?: string | null; reasoning_content?: string | null };
   }[];
-  error?: { message?: string } | string;
+  error?: { message?: string; code?: number | string; type?: string } | string;
 }
 
 interface ModelsListResponse {
   data?: { id?: string }[];
+}
+
+function classifyInlineNvidiaError(rawError: OpenAiCompatChunk['error']): AiProviderError {
+  const rawMessage =
+    typeof rawError === 'string'
+      ? rawError
+      : rawError?.message ?? 'NVIDIA streaming error.';
+  const msg = sanitizeErrorMessage(rawMessage, 'NVIDIA streaming error.');
+  const lower = msg.toLowerCase();
+  const code = typeof rawError === 'object' && rawError !== null ? Number(rawError.code) : NaN;
+
+  if (code === 429 || lower.includes('rate limit') || lower.includes('quota')) {
+    return new AiProviderError({
+      kind: 'quota_exhausted',
+      provider: 'nvidia',
+      statusCode: 429,
+      message: msg,
+    });
+  }
+  if (code === 401 || code === 403 || lower.includes('unauthorized') || lower.includes('invalid api key')) {
+    return new AiProviderError({
+      kind: 'invalid_key',
+      provider: 'nvidia',
+      statusCode: Number.isFinite(code) ? code : 401,
+      message: msg,
+    });
+  }
+  return new AiProviderError({
+    kind: 'provider_unavailable',
+    provider: 'nvidia',
+    statusCode: Number.isFinite(code) ? code : null,
+    message: msg,
+  });
 }
 
 /**
@@ -38,11 +96,15 @@ interface ModelsListResponse {
  * - Never accepts audio (audio transcription stays on Gemini).
  * - Sets `reasoning_effort: "low"` by default to avoid expensive max-reasoning stalls.
  * - Handles `delta.reasoning_content` safely as connecting/keep-alive progress without
- *   exposing raw internal reasoning text as the final answer.
+ *   counting it as useful response tokens or disarming the first-content timeout.
+ * - Immediately aborts on inline SSE error frames instead of hanging until timeout.
  */
 export async function generateWithNvidia(
   input: ProviderGenerateInput,
-  options?: { reasoningEffort?: NvidiaReasoningEffort }
+  options?: {
+    reasoningEffort?: NvidiaReasoningEffort;
+    firstTokenTimeoutMs?: number;
+  }
 ): Promise<ProviderGenerateOutput> {
   const startMs = Date.now();
   const effectiveModel = input.model?.trim() || DEFAULT_NVIDIA_MODEL;
@@ -73,6 +135,7 @@ export async function generateWithNvidia(
   const expectJson = input.expectJson !== false;
   // Enable progressive streaming by default for text; vision/OCR uses JSON for deterministic parsing.
   const useStreaming = Boolean(input.enableStreaming && !input.inlineMedia);
+  const effectiveMaxTokens = computeNvidiaMaxTokens(input.maxOutputTokens, expectJson);
   const body = JSON.stringify({
     model: effectiveModel,
     messages: [
@@ -80,86 +143,107 @@ export async function generateWithNvidia(
       { role: 'user', content: userContent },
     ],
     temperature: 0.2,
-    max_tokens: input.maxOutputTokens,
+    max_tokens: effectiveMaxTokens,
     reasoning_effort: reasoningEffort,
     stream: useStreaming,
   });
 
-  const totalTimeoutMs = Math.max(input.timeoutMs, NVIDIA_TOTAL_TIMEOUT_MS);
-  const firstTokenTimeoutMs = Math.min(NVIDIA_FIRST_TOKEN_TIMEOUT_MS, totalTimeoutMs);
+  const totalTimeoutMs =
+    Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? input.timeoutMs
+      : NVIDIA_TOTAL_TIMEOUT_MS;
+  const requestedFirstTokenMs = options?.firstTokenTimeoutMs ?? NVIDIA_FIRST_TOKEN_TIMEOUT_MS;
+  const firstTokenTimeoutMs = Math.min(requestedFirstTokenMs, totalTimeoutMs);
 
   let accumulatedStreamText = '';
   let lastFinishReason: string | null | undefined;
   let firstTokenRecorded = false;
   let recordedTtftMs: number | null = null;
   let sawReasoningOnly = false;
-  let inlineStreamError: string | null = null;
+  let inlineStreamError: AiProviderError | null = null;
 
-  const res = useStreaming
-    ? await executeXhrRequest('nvidia', {
-        url: `${NVIDIA_API_BASE}/chat/completions`,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${input.apiKey}`,
-          Accept: 'text/event-stream, application/json',
-        },
-        body,
-        timeoutMs: totalTimeoutMs,
-        firstTokenTimeoutMs,
-        signal: input.signal,
-        onSseDataLine: (line) => {
-          try {
-            const chunk = JSON.parse(line) as OpenAiCompatChunk;
-            if (chunk.error) {
-              inlineStreamError =
-                typeof chunk.error === 'string'
-                  ? chunk.error
-                  : chunk.error.message ?? 'NVIDIA streaming error.';
+  let res;
+  try {
+    res = useStreaming
+      ? await executeXhrRequest('nvidia', {
+          url: `${NVIDIA_API_BASE}/chat/completions`,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${input.apiKey}`,
+            Accept: 'text/event-stream, application/json',
+          },
+          body,
+          timeoutMs: totalTimeoutMs,
+          firstTokenTimeoutMs,
+          signal: input.signal,
+          onSseDataLine: (line) => {
+            try {
+              const chunk = JSON.parse(line) as OpenAiCompatChunk;
+              if (chunk.error) {
+                const err = classifyInlineNvidiaError(chunk.error);
+                inlineStreamError = err;
+                // Abort SSE stream immediately instead of hanging until timeout
+                return err;
+              }
+              const choice = chunk.choices?.[0];
+              if (choice?.finish_reason) {
+                lastFinishReason = choice.finish_reason;
+              }
+              if (choice?.delta?.reasoning_content) {
+                if (!firstTokenRecorded) {
+                  sawReasoningOnly = true;
+                  input.onPhase?.('connecting');
+                }
+              }
+              const delta = typeof choice?.delta?.content === 'string' ? choice.delta.content : '';
+              if (delta) {
+                const isUsefulFirst = !firstTokenRecorded && delta.trim().length > 0;
+                if (firstTokenRecorded || isUsefulFirst) {
+                  accumulatedStreamText += delta;
+                }
+                if (isUsefulFirst) {
+                  firstTokenRecorded = true;
+                  recordedTtftMs = Math.max(0, Date.now() - startMs);
+                  input.onPhase?.('receiving');
+                  input.onFirstToken?.(recordedTtftMs);
+                  input.onStreamDelta?.(delta, accumulatedStreamText.length);
+                  // Clear firstTokenTimer ONLY when actual non-whitespace answer content arrives
+                  return true;
+                }
+                if (firstTokenRecorded) {
+                  input.onStreamDelta?.(delta, accumulatedStreamText.length);
+                }
+              }
+              return false;
+            } catch {
+              // Ignore partial SSE chunk boundaries
               return false;
             }
-            const choice = chunk.choices?.[0];
-            if (choice?.finish_reason) {
-              lastFinishReason = choice.finish_reason;
-            }
-            if (choice?.delta?.reasoning_content) {
-              sawReasoningOnly = true;
-              if (!firstTokenRecorded) {
-                input.onPhase?.('connecting');
-              }
-            }
-            const delta = choice?.delta?.content ?? '';
-            if (delta) {
-              accumulatedStreamText += delta;
-              if (!firstTokenRecorded) {
-                firstTokenRecorded = true;
-                recordedTtftMs = Math.max(0, Date.now() - startMs);
-                input.onPhase?.('receiving');
-                input.onFirstToken?.(recordedTtftMs);
-              }
-              input.onStreamDelta?.(delta, accumulatedStreamText.length);
-              // Clear firstTokenTimer ONLY when actual answer content arrives
-              return true;
-            }
-            return false;
-          } catch {
-            // Ignore partial SSE chunk boundaries
-            return false;
-          }
-        },
-      })
-    : await executeJsonRequest('nvidia', {
-        url: `${NVIDIA_API_BASE}/chat/completions`,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${input.apiKey}`,
-          Accept: 'application/json',
-        },
-        body,
-        timeoutMs: input.inlineMedia ? Math.max(input.timeoutMs, 35_000) : totalTimeoutMs,
-        signal: input.signal,
+          },
+        })
+      : await executeJsonRequest('nvidia', {
+          url: `${NVIDIA_API_BASE}/chat/completions`,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${input.apiKey}`,
+            Accept: 'application/json',
+          },
+          body,
+          timeoutMs: totalTimeoutMs,
+          signal: input.signal,
+        });
+  } catch (err: unknown) {
+    if (err instanceof AiProviderError && err.kind === 'timeout' && sawReasoningOnly && !firstTokenRecorded) {
+      throw new AiProviderError({
+        kind: 'timeout',
+        provider: 'nvidia',
+        message: `NVIDIA GLM-5.3-Flash emitted only reasoning without useful answer text within ${Math.round(firstTokenTimeoutMs / 1000)}s. Tap Retry or switch to Gemini.`,
       });
+    }
+    throw err;
+  }
 
   if (res.status < 200 || res.status >= 300) {
     throw mapHttpStatusToError({
@@ -171,11 +255,7 @@ export async function generateWithNvidia(
   }
 
   if (inlineStreamError) {
-    throw new AiProviderError({
-      kind: 'provider_unavailable',
-      provider: 'nvidia',
-      message: inlineStreamError,
-    });
+    throw inlineStreamError;
   }
 
   input.onPhase?.('validating');
@@ -195,21 +275,14 @@ export async function generateWithNvidia(
       });
     }
     if (payload.error) {
-      throw new AiProviderError({
-        kind: 'provider_unavailable',
-        provider: 'nvidia',
-        message:
-          typeof payload.error === 'string'
-            ? payload.error
-            : payload.error.message ?? 'NVIDIA NIM returned an error.',
-      });
+      throw classifyInlineNvidiaError(payload.error);
     }
     const msg = payload.choices?.[0]?.message;
     lastFinishReason = payload.choices?.[0]?.finish_reason ?? lastFinishReason;
     if (msg?.reasoning_content && !msg?.content) {
       sawReasoningOnly = true;
     }
-    finalText = msg?.content ?? '';
+    finalText = typeof msg?.content === 'string' ? msg.content : '';
   }
 
   if (!finalText.trim()) {
@@ -248,9 +321,25 @@ export async function generateWithNvidia(
   };
 }
 
+export type NvidiaConnectionTestResult =
+  | {
+      ok: true;
+      latencyMs: number;
+      firstContentMs: number | null;
+      modelAvailable: boolean;
+      inferenceVerified: boolean;
+    }
+  | {
+      ok: false;
+      error: AiProviderError;
+      modelAvailable?: boolean;
+      inferenceVerified?: boolean;
+    };
+
 /**
- * Verifies NVIDIA NIM key validity AND checks whether `z-ai/glm-5.3-flash` is available
- * on the endpoint without misreporting model/quota/network failures as invalid credentials.
+ * Verifies NVIDIA NIM key validity, confirms `z-ai/glm-5.3-flash` is listed on `/v1/models`,
+ * AND runs a lightweight real streaming inference probe (`POST /v1/chat/completions`) so the
+ * Settings check catches real timeouts/reasoning-only stalls rather than passing on `/models` alone.
  * Never logs or exposes the API key.
  */
 export async function testNvidiaConnection(params: {
@@ -258,9 +347,12 @@ export async function testNvidiaConnection(params: {
   model?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<{ ok: true; latencyMs: number; modelAvailable: boolean } | { ok: false; error: AiProviderError }> {
+  /** Default true: verifies real text generation, not just /v1/models listing */
+  verifyInference?: boolean;
+}): Promise<NvidiaConnectionTestResult> {
   const start = Date.now();
   const targetModel = params.model?.trim() || DEFAULT_NVIDIA_MODEL;
+  const timeoutMs = params.timeoutMs ?? 20_000;
   try {
     const res = await executeJsonRequest('nvidia', {
       url: `${NVIDIA_API_BASE}/models`,
@@ -269,7 +361,7 @@ export async function testNvidiaConnection(params: {
         Authorization: `Bearer ${params.apiKey}`,
         Accept: 'application/json',
       },
-      timeoutMs: params.timeoutMs ?? 15_000,
+      timeoutMs: Math.min(timeoutMs, 15_000),
       signal: params.signal,
     });
     if (res.status < 200 || res.status >= 300) {
@@ -297,6 +389,8 @@ export async function testNvidiaConnection(params: {
     if (!modelAvailable) {
       return {
         ok: false,
+        modelAvailable: false,
+        inferenceVerified: false,
         error: new AiProviderError({
           kind: 'provider_unavailable',
           provider: 'nvidia',
@@ -306,13 +400,58 @@ export async function testNvidiaConnection(params: {
       };
     }
 
-    return { ok: true, latencyMs: Math.max(0, Date.now() - start), modelAvailable: true };
+    if (params.verifyInference === false) {
+      return {
+        ok: true,
+        latencyMs: Math.max(0, Date.now() - start),
+        firstContentMs: null,
+        modelAvailable: true,
+        inferenceVerified: false,
+      };
+    }
+
+    // Step 2: real lightweight inference probe (measures first useful content latency separately)
+    const probeStart = Date.now();
+    const probeOut = await generateWithNvidia(
+      {
+        apiKey: params.apiKey,
+        model: targetModel,
+        prompt: {
+          promptVersion: 'nvidia_probe',
+          systemPrompt: 'Reply with the single word OK.',
+          userPrompt: 'Ping',
+        },
+        maxOutputTokens: NVIDIA_MIN_TEXT_MAX_TOKENS,
+        timeoutMs,
+        enableStreaming: true,
+        expectJson: false,
+        signal: params.signal,
+      },
+      {
+        reasoningEffort: 'low',
+        firstTokenTimeoutMs: Math.min(timeoutMs, NVIDIA_FIRST_TOKEN_TIMEOUT_MS),
+      }
+    );
+
+    return {
+      ok: true,
+      latencyMs: Math.max(0, Date.now() - probeStart),
+      firstContentMs: probeOut.timeToFirstTokenMs,
+      modelAvailable: true,
+      inferenceVerified: true,
+    };
   } catch (err: unknown) {
     if (err instanceof AiProviderError) {
-      return { ok: false, error: err };
+      return {
+        ok: false,
+        modelAvailable: true,
+        inferenceVerified: false,
+        error: err,
+      };
     }
     return {
       ok: false,
+      inferenceVerified: false,
       error: new AiProviderError({
         kind: 'network_error',
         provider: 'nvidia',

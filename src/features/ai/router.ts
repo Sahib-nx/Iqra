@@ -7,7 +7,7 @@ import {
   type ProviderGenerateInput,
   type ProviderGenerateOutput,
 } from './adapters/geminiAdapter';
-import { generateWithNvidia } from './adapters/nvidiaAdapter';
+import { generateWithNvidia, NVIDIA_TOTAL_TIMEOUT_MS } from './adapters/nvidiaAdapter';
 import type { StreamPhase } from './adapters/sseTransport';
 import {
   buildExplanationCacheKey,
@@ -22,13 +22,22 @@ import {
   modelSupportsModality,
   type AiModality,
 } from './modelRegistry';
-import { buildExplainPrompt, PROMPT_VERSION } from './promptBuilder';
-import { parseAndValidateExplanation } from './schemaValidator';
+import {
+  buildExplainPrompt,
+  buildReadingQuestionPrompt,
+  PROMPT_VERSION,
+} from './promptBuilder';
+import {
+  parseAndValidateExplanation,
+  parseAndValidateReadingQuestion,
+} from './schemaValidator';
 import {
   AiProviderError,
   type AiConversationTurn,
   type AiDetailLevel,
   type AiProviderId,
+  type AiQuestionContext,
+  type AiQuestionResponseResult,
   type AiResponseResult,
   type AiSourceContext,
   type AiTargetLanguage,
@@ -153,8 +162,26 @@ function isRetryableTransientError(err: AiProviderError): boolean {
   );
 }
 
+export interface ReadingQuestionRequest {
+  requestId: string;
+  scopeKey?: string;
+  question: string;
+  context: AiQuestionContext;
+  language: AiTargetLanguage;
+  detail: AiDetailLevel;
+  settings: AiUserSettings;
+  history?: readonly AiConversationTurn[];
+  contextSummary?: string;
+  preferredProvider?: AiProviderId;
+  enableStreaming?: boolean;
+  signal?: AbortSignal;
+  onPhase?: (phase: StreamPhase, provider: AiProviderId) => void;
+  onStreamDelta?: (deltaText: string, totalChars: number, provider: AiProviderId) => void;
+}
+
 export interface AiRouter {
   explain(req: ExplainRequest): Promise<AiResponseResult>;
+  answerReadingQuestion(req: ReadingQuestionRequest): Promise<AiQuestionResponseResult>;
   executeTask(req: AiTaskRequest): Promise<AiTaskResult>;
   isProviderCoolingDown(provider: AiProviderId): boolean;
   getCooldownRemainingMs(provider: AiProviderId): number;
@@ -245,13 +272,18 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       ensureNotStaleOrAborted(params.scopeKey, params.requestId, params.provider, params.signal);
+      const effectiveTimeoutMs =
+        params.timeoutMs ??
+        (params.provider === 'nvidia'
+          ? Math.max(deps.timeoutMs!, NVIDIA_TOTAL_TIMEOUT_MS)
+          : deps.timeoutMs!);
       try {
         const output = await callFn({
           apiKey: params.apiKey,
           model: params.model,
           prompt: params.prompt,
           maxOutputTokens: params.maxOutputTokens,
-          timeoutMs: params.timeoutMs ?? deps.timeoutMs!,
+          timeoutMs: effectiveTimeoutMs,
           inlineMedia: params.inlineMedia,
           enableStreaming: params.enableStreaming,
           expectJson: params.expectJson,
@@ -293,9 +325,14 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
         }
 
         lastError = providerErr;
-        // Never duplicate/retry automatically if streaming already started delivering tokens
+        // Never duplicate/retry automatically if streaming already started delivering tokens.
+        // Also avoid waiting through a second 18s+ timeout when NVIDIA already stalled on
+        // first content / reasoning-only so failover to Gemini stays responsive.
+        const skipSlowNvidiaTimeoutRetry =
+          params.provider === 'nvidia' && providerErr.kind === 'timeout';
         if (
           !receivedStreamChunk &&
+          !skipSlowNvidiaTimeoutRetry &&
           attempt === 0 &&
           params.allowSingleRetry &&
           isRetryableTransientError(providerErr)
@@ -834,6 +871,53 @@ export function createAiRouter(overrides?: Partial<AiRouterDependencies>): AiRou
 
         throw primaryErr;
       }
+    },
+
+    async answerReadingQuestion(req: ReadingQuestionRequest): Promise<AiQuestionResponseResult> {
+      const startedAt = deps.now!();
+      const scopeKey = req.scopeKey ?? 'reading_question';
+      const prompt = buildReadingQuestionPrompt({
+        question: req.question,
+        context: req.context,
+        language: req.language,
+        detail: req.detail,
+        history: req.history,
+        contextSummary: req.contextSummary,
+      });
+      const maxOutputTokens = getMaxOutputTokensForTask('reading_followup', req.detail);
+
+      const routed = await this.executeTask({
+        requestId: req.requestId,
+        scopeKey,
+        taskName: 'answer_reading_question',
+        modality: 'text',
+        systemPrompt: prompt.systemPrompt,
+        userPrompt: prompt.userPrompt,
+        maxOutputTokens,
+        expectJson: true,
+        settings: req.settings,
+        preferredProvider: req.preferredProvider,
+        enableStreaming: req.enableStreaming,
+        signal: req.signal,
+        onPhase: req.onPhase,
+        onStreamDelta: req.onStreamDelta,
+      });
+
+      const validated = parseAndValidateReadingQuestion(routed.rawText, routed.provider);
+      ensureNotStaleOrAborted(scopeKey, req.requestId, routed.provider, req.signal);
+
+      const latencyMs = Math.max(0, deps.now!() - startedAt);
+      perf.recordDuration('ai_total_latency', latencyMs, routed.provider);
+      return {
+        data: validated.data,
+        provider: routed.provider,
+        model: routed.model,
+        promptVersion: prompt.promptVersion,
+        usedFallback: routed.usedFallback,
+        fallbackReason: routed.fallbackReason,
+        latencyMs,
+        timeToFirstTokenMs: routed.timeToFirstTokenMs,
+      };
     },
   };
 }
